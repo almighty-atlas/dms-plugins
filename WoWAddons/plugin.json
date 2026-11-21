@@ -1,0 +1,24 @@
+{
+  "id": "wowAddons",
+  "name": "WoW Addons",
+  "description": "Discover, install, update and roll back World of Warcraft addons from the DankBar",
+  "version": "0.1.0",
+  "author": "almighty-atlas",
+  "type": "widget",
+  "capabilities": [
+    "dankbar-widget"
+  ],
+  "component": "./Widget.qml",
+  "icon": "extension",
+  "settings": "./Settings.qml",
+  "requires_dms": ">=2.1.0",
+  "requires": [
+    "python3"
+  ],
+  "permissions": [
+    "network",
+    "process",
+    "settings_read",
+    "settings_write"
+  ]
+}

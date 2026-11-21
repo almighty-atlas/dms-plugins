@@ -1,0 +1,13 @@
+{
+    "id": "wowAddons",
+    "name": "WoW Addons",
+    "capabilities": ["dankbar-widget"],
+    "category": "utilities",
+    "repo": "https://github.com/almighty-atlas/dms-plugins",
+    "path": "WoWAddons",
+    "author": "almighty-atlas",
+    "description": "Discover, install, update and roll back World of Warcraft addons from the DankBar",
+    "dependencies": ["python3"],
+    "compositors": ["any"],
+    "distro": ["any"]
+}

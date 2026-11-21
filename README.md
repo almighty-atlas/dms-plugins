@@ -1,7 +1,7 @@
 # DMS Plugins
 
 > **In a nutshell**
-> A small collection of plugins for [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) that you can install straight from the DMS settings. Add this repo as a registry once, then browse, install and update the plugins like any other. Currently ships a Guild Wars 2 world boss timer for the DankBar.
+> A small collection of plugins for [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) that you can install straight from the DMS settings. Add this repo as a registry once, then browse, install and update the plugins like any other. Currently ships a Guild Wars 2 world boss timer and a World of Warcraft addon manager for the DankBar.
 
 > [!NOTE]
 > **About this code:** large parts of the plugins in this repository were written with AI assistance. As with any third-party code, feel free to have a look at it before you run it.
@@ -19,6 +19,7 @@
 | Plugin | ID | Description |
 |--------|----|-------------|
 | [GW2 Boss Timer](./GW2BossTimer) | `gw2BossTimer` | Shows upcoming Guild Wars 2 world boss spawns with countdown timers in the DankBar |
+| [WoW Addons](./WoWAddons) | `wowAddons` | World of Warcraft addon manager: search, install, update and roll back addons; requires `python3` |
 
 ## Installation
 
@@ -52,11 +53,20 @@ dms restart
 ```
 .
 ├── plugins/                 # registry entries (one JSON file per plugin)
-│   └── gw2-boss-timer.json
+│   ├── gw2-boss-timer.json
+│   └── wow-addons.json
 ├── GW2BossTimer/            # plugin sources
 │   ├── plugin.json
 │   ├── Widget.qml
 │   ├── Settings.qml
+│   └── README.md
+├── WoWAddons/               # WoW addon manager (QML + Python backend)
+│   ├── plugin.json
+│   ├── Widget.qml
+│   ├── Settings.qml
+│   ├── components/
+│   ├── backend/wowaddons.py
+│   ├── tests/
 │   └── README.md
 └── README.md
 ```
