@@ -1036,7 +1036,7 @@ def managed_view(rec: dict, folders: dict) -> dict:
         "id": rec["id"],
         "managed": True,
         "provider": rec["provider"],
-        "providerLabel": PROVIDERS.get(rec["provider"], {}).get("label", rec["provider"]),
+        "providerLabel": "CurseForge-App" if rec.get("source") == "cfapp" else PROVIDERS.get(rec["provider"], {}).get("label", rec["provider"]),
         "externalId": rec["externalId"],
         "name": rec["name"] or (main["title"] if main else rec["id"]),
         "author": rec.get("author") or (main["author"] if main else ""),
@@ -1158,12 +1158,122 @@ def adopt(inst: dict, state: dict, res: dict, folders_present: list[str], releas
     }
 
 
+def cf_app_files() -> list[Path]:
+    """AddonGameInstance.json of the CurseForge app (AppImage, Flatpak)."""
+    if os.environ.get("WOWADDONS_CF_APP_FILE"):
+        return [Path(os.environ["WOWADDONS_CF_APP_FILE"])]
+    config = xdg("XDG_CONFIG_HOME", ".config")
+    rel = Path("agent") / "GameInstances" / "AddonGameInstance.json"
+    candidates = [
+        config / "CurseForge" / rel,
+        Path.home() / ".var/app/com.curseforge.CurseForge/config/CurseForge" / rel,
+    ]
+    return [c for c in candidates if c.is_file()]
+
+
+def same_path(a: str, b: str) -> bool:
+    try:
+        return os.path.realpath(a.rstrip("/")) == os.path.realpath(b.rstrip("/"))
+    except (OSError, ValueError):
+        return False
+
+
+def import_curseforge_app(inst: dict, state: dict, folders: dict | None = None) -> int:
+    """Takes over what the CurseForge app installed: project, file and folders.
+
+    No network. A record that came from the app is refreshed when the app has
+    a newer file (higher file id); records this plugin installed are left alone,
+    hub/TukUI guesses ("adopted") yield the folders to the app's record.
+    """
+    folders = scan_folders(inst) if folders is None else folders
+    records = inst_state(state, inst)["addons"]
+    count = 0
+    for path in cf_app_files():
+        try:
+            instances = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for game in instances if isinstance(instances, list) else []:
+            if not isinstance(game, dict) or not same_path(str(game.get("installPath", "")), inst["id"]):
+                continue
+            for addon in game.get("installedAddons") or []:
+                f = addon.get("installedFile") or {}
+                project, file_id = addon.get("addonID"), f.get("id")
+                if not project or not file_id:
+                    continue
+                mods = [m.get("foldername") for m in f.get("modules") or [] if m.get("foldername")]
+                present = [m for m in mods if m in folders]
+                if not present:
+                    continue
+                rid = f"curseforge:{project}"
+                rec = records.get(rid)
+                if rec and rec.get("source") != "cfapp":
+                    continue
+                if rec and str(rec.get("releaseId", "")).isdigit() and int(rec["releaseId"]) > int(file_id):
+                    continue  # updated by this plugin since
+                for other_id, other in list(records.items()):
+                    if other_id == rid or other.get("source") != "adopted":
+                        continue
+                    rest = [x for x in other["folders"] if x not in present]
+                    if len(rest) != len(other["folders"]):
+                        if rest:
+                            other["folders"] = rest
+                        else:
+                            del records[other_id]
+                owned_elsewhere = {x for r_id, r in records.items() if r_id != rid for x in r["folders"]}
+                present = [m for m in present if m not in owned_elsewhere]
+                if not present:
+                    continue
+                # The app lists modules in any order; the main folder is the one
+                # named like the addon, else the shortest name (Questie, not QuestieTrace).
+                wanted = re.sub(r"[^a-z0-9]", "", (addon.get("name") or "").lower())
+                present.sort(key=lambda m: (re.sub(r"[^a-z0-9]", "", m.lower()) != wanted, len(m), m.lower()))
+                main = folders.get(present[0], {})
+                version = main.get("version") or re.sub(r"\.zip$", "", f.get("fileName", ""), flags=re.I)
+                authors = addon.get("primaryAuthor") or ", ".join(a.get("name", "") for a in addon.get("authors") or [])
+                latest = (rec or {}).get("latest")
+                if latest and str(latest.get("releaseId", "")).isdigit() and int(latest["releaseId"]) <= int(file_id):
+                    latest = None
+                records[rid] = {
+                    "id": rid,
+                    "provider": "curseforge",
+                    "externalId": str(project),
+                    "name": clean_text(addon.get("name", "")) or main.get("title", present[0]),
+                    "author": clean_text(authors),
+                    "version": version,
+                    "releaseId": str(file_id),
+                    "url": addon.get("webSiteURL", ""),
+                    "thumbnail": addon.get("thumbnailUrl", ""),
+                    "folders": present,
+                    "source": "cfapp",
+                    "ignored": bool(rec and rec.get("ignored")),
+                    "installedAt": (rec or {}).get("installedAt") or int(time.time()),
+                    "updatedAt": int(time.time()),
+                    "latest": latest or {"version": version, "releaseId": str(file_id), "updated": f.get("fileDate", "")},
+                }
+                count += 1
+    return count
+
+
+def cf_app_signature() -> str:
+    sig = []
+    for path in cf_app_files():
+        try:
+            st = path.stat()
+            sig.append(f"{path}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            pass
+    return "|".join(sig)
+
+
 def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
     folders = scan_folders(inst)
     records = inst_state(state, inst)["addons"]
+    stats = {"hub": 0, "tukui": 0, "curseforge": 0, "cfapp": 0, "errors": []}
+    stats["cfapp"] = import_curseforge_app(inst, state, folders)
+    inst_state(state, inst)["cfAppSig"] = cf_app_signature()
     owned = {f for r in records.values() for f in r["folders"]}
     unmanaged = [n for n in folders if n not in owned]
-    stats = {"hub": 0, "tukui": 0, "curseforge": 0, "errors": []}
     if not unmanaged:
         return stats
 
@@ -1285,7 +1395,7 @@ def check_updates(inst: dict, state: dict, settings: dict) -> list[str]:
         if provider not in PROVIDERS:
             continue
         if provider == "curseforge" and not (settings.get("curseforgeApiKey") or "").strip():
-            errors.append("CurseForge-Addons: kein API-Key gesetzt, Updates nicht geprüft.")
+            errors.append("CurseForge-Addons: ohne eigenen API-Key keine Update-Prüfung. Key in den Einstellungen setzen oder weiter über die CurseForge-App aktualisieren.")
             continue
         try:
             got = {}
@@ -1359,6 +1469,17 @@ def cmd_installations(args, settings):
 
 def cmd_list(args, settings):
     inst = get_installation(settings, args.inst)
+    sig = cf_app_signature()
+    if sig and not args.match and load_state()["installs"].get(inst["id"], {}).get("cfAppSig") != sig:
+        with Locked():
+            state = load_state()
+            imported = import_curseforge_app(inst, state)
+            inst_state(state, inst)["cfAppSig"] = sig
+            save_state(state)
+        if imported and not args.check:
+            out = build_list(inst, state)
+            out["message"] = f"{imported} Addon(s) aus der CurseForge-App übernommen."
+            return out
     if args.match or args.check:
         with Locked():
             state = load_state()

@@ -184,6 +184,15 @@ StyledRect {
                 font.pixelSize: Theme.fontSizeSmall - 1
             }
 
+            StyledText {
+                visible: row.addon.source === "cfapp"
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: "Aus der CurseForge-App übernommen. Update-Prüfung braucht einen eigenen CurseForge-API-Key (Einstellungen); ohne Key weiter in der App aktualisieren, die Liste zieht automatisch nach."
+                color: Theme.surfaceVariantText
+                font.pixelSize: Theme.fontSizeSmall - 1
+            }
+
             Flow {
                 width: parent.width
                 spacing: Theme.spacingS

@@ -170,7 +170,7 @@ Item {
             if (data.ok) {
                 applyList(data);
                 if (match && data.match)
-                    data.message = "Erkannt: " + (data.match.hub + data.match.tukui + data.match.curseforge) + " Addon(s).";
+                    data.message = "Erkannt: " + (data.match.cfapp + data.match.hub + data.match.tukui + data.match.curseforge) + " Addon(s).";
                 else if (check)
                     data.message = data.counts.updates ? data.counts.updates + " Update(s) verfügbar." : "Alles aktuell.";
             }

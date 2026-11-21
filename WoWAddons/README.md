@@ -30,7 +30,7 @@ dms ipc call plugin-scan reload wowAddons
 - **Installation picker**: every detected client (Retail, Classic flavors, Anniversary, Forever, Titan Reforged, PTR/Beta). The globe button searches again.
 - **Meine Addons**: all addons in `Interface/AddOns`, modules grouped under their parent (e.g. `ElvUI_Options` under `ElvUI`). Filter by text or by *Updates / Verwaltet / Manuell*. Click a row for *Aktualisieren*, *Zurückrollen*, *Updates ignorieren*, *Seite*, *Entfernen* (asks twice).
   - **Prüfen** checks all managed addons for updates, **Alle** installs every available update.
-  - **Erkennen** matches hand-copied addons to a source without touching their files: WowUp Hub by WowUp fingerprint (exact release), TukUI by folder set, CurseForge by the TOC's `X-Curse-Project-ID` (only with an API key).
+  - **Erkennen** matches hand-copied addons to a source without touching their files: CurseForge app data, WowUp Hub by WowUp fingerprint (exact release), TukUI by folder set, CurseForge by the TOC's `X-Curse-Project-ID` (only with an API key).
 - **Addons holen**: search or browse *Beliebt* / *Neu aktualisiert* on WowUp Hub or CurseForge, list TukUI. The link field installs from GitHub repositories (release ZIPs, BigWigs packager `release.json` aware), CurseForge and WowUp addon pages, TukUI pages or a direct `https://….zip`.
 
 ## Sources
@@ -42,6 +42,8 @@ dms ipc call plugin-scan reload wowAddons
 | GitHub releases | no (optional token against the 60 req/h limit) | via link | yes |
 | CurseForge (`api.curseforge.com`) | **own API key** (console.curseforge.com) | yes | yes |
 | Direct ZIP link | no | via link | no |
+
+**CurseForge app:** addons installed with the CurseForge app (AppImage or Flatpak) are taken over automatically from `~/.config/CurseForge/agent/GameInstances/AddonGameInstance.json` (project, file and folders, no network). The list follows the app whenever that file changes; once this plugin updates an addon, the newer file wins. Checking those addons for updates needs your own CurseForge API key; without one, keep updating them in the app.
 
 WowInterface is not supported yet. Unlike WoWDeck, no CurseForge key is bundled.
 

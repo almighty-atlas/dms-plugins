@@ -135,6 +135,42 @@ class BackendTest(unittest.TestCase):
         self.assertFalse((self.addons / "Demo").exists())
         self.assertEqual(out["counts"]["managed"], 0)
 
+    def test_imports_curseforge_app_installs(self):
+        for name in ("Questie", "QuestieTrace", "Mine"):
+            self.write_addon(name, f"## Title: {name}\n## Version: {name}-v\n")
+        app = self.tmp / "AddonGameInstance.json"
+
+        def write_app(file_id):
+            app.write_text(json.dumps([{"installPath": str(self.flavor) + "/", "installedAddons": [
+                {"addonID": 334372, "name": "Questie", "primaryAuthor": "Aero", "webSiteURL": "https://cf/questie",
+                 "installedFile": {"id": file_id, "fileName": "Questie-v1.zip",
+                                   "modules": [{"foldername": "QuestieTrace"}, {"foldername": "Questie"}]}},
+                {"addonID": 7, "name": "Mine", "installedFile": {"id": 5, "fileName": "Mine.zip", "modules": [{"foldername": "Mine"}]}},
+            ]}]))
+
+        write_app(100)
+        state = self.w.load_state()
+        records = self.w.inst_state(state, self.inst)["addons"]
+        records["hub:1"] = {"id": "hub:1", "provider": "hub", "externalId": "1", "name": "Questie", "folders": ["Questie"], "source": "adopted"}
+        records["url:x"] = {"id": "url:x", "provider": "url", "externalId": "x", "name": "Mine", "folders": ["Mine"], "source": "installed"}
+        with mock.patch.dict(os.environ, {"WOWADDONS_CF_APP_FILE": str(app)}):
+            self.assertEqual(self.w.import_curseforge_app(self.inst, state), 1)
+            rec = records["curseforge:334372"]
+            self.assertEqual(rec["folders"], ["Questie", "QuestieTrace"])
+            self.assertEqual(rec["version"], "Questie-v")
+            self.assertEqual((rec["releaseId"], rec["source"]), ("100", "cfapp"))
+            self.assertNotIn("hub:1", records, "app wins over a fingerprint guess")
+            self.assertIn("url:x", records, "plugin installs stay")
+            self.assertNotIn("curseforge:7", records)
+
+            rec["releaseId"] = "150"  # updated by the plugin meanwhile
+            write_app(120)
+            self.w.import_curseforge_app(self.inst, state)
+            self.assertEqual(records["curseforge:334372"]["releaseId"], "150")
+            write_app(200)  # app updated it later
+            self.w.import_curseforge_app(self.inst, state)
+            self.assertEqual(records["curseforge:334372"]["releaseId"], "200")
+
     def test_main_always_prints_json(self):
         buf = io.StringIO()
         with mock.patch.object(sys, "stdout", buf):
