@@ -188,7 +188,7 @@ StyledRect {
                 visible: row.addon.source === "cfapp"
                 width: parent.width
                 wrapMode: Text.WordWrap
-                text: "Aus der CurseForge-App übernommen. Update-Prüfung braucht einen eigenen CurseForge-API-Key (Einstellungen); ohne Key weiter in der App aktualisieren, die Liste zieht automatisch nach."
+                text: "Aus der CurseForge-App übernommen. Updates über dieses Plugin oder weiter in der App; die Liste zieht automatisch nach."
                 color: Theme.surfaceVariantText
                 font.pixelSize: Theme.fontSizeSmall - 1
             }

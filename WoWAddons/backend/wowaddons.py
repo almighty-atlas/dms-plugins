@@ -36,6 +36,9 @@ USER_AGENT = f"dms-wowaddons/{VERSION}"
 HUB_API = "https://hub.wowup.io"
 HUB_WEB = "https://wowup.io"
 CF_API = "https://api.curseforge.com/v1"
+# The website's own API: no key, files of one project only. Used for update
+# checks and downloads when no API key is set.
+CF_WEB_API = "https://www.curseforge.com/api/v1"
 TUKUI_API = "https://api.tukui.org/v1/addons"
 GH_API = "https://api.github.com"
 
@@ -191,7 +194,9 @@ def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, ti
             payload = b"".join(chunks)
     except urllib.error.HTTPError as err:
         if err.code in (401, 403) and "curseforge" in host:
-            raise UserError("CurseForge lehnt den API-Key ab (HTTP %d)." % err.code)
+            if "X-Api-Key" in hdrs:
+                raise UserError("CurseForge lehnt den API-Key ab (HTTP %d)." % err.code)
+            raise UserError("CurseForge blockt die Anfrage (HTTP %d)." % err.code)
         if err.code == 403 and "github" in host:
             raise UserError("GitHub-Limit erreicht (HTTP 403). Optional GitHub-Token in den Einstellungen setzen.")
         if err.code == 404:
@@ -729,7 +734,47 @@ def cf_search(inst, query, settings, sort="2", slug=""):
     return [r for r in (cf_result(m, inst, pre) for m in data.get("data") or []) if r]
 
 
+def cf_public_latest(inst: dict, mod_id: str, prerelease: bool) -> dict | None:
+    """Newest file for the flavor from the website API (no key, no project metadata)."""
+    params = {"pageIndex": 0, "pageSize": 50, "sort": "dateCreated", "sortDescending": "true"}
+    data = http(f"{CF_WEB_API}/mods/{int(mod_id)}/files?{urllib.parse.urlencode(params)}")
+    allowed = {1, 2, 3} if prerelease else {1}
+    best = None
+    for f in data.get("data") or []:
+        if inst["cfType"] in (f.get("gameVersionTypeIds") or []) and f.get("releaseType") in allowed:
+            if not best or f["id"] > best["id"]:
+                best = f
+    if not best:
+        return None
+    version = re.sub(r"\.zip$", "", best.get("displayName") or best.get("fileName") or "", flags=re.I)
+    return result(
+        "curseforge", mod_id, "", version=version, release_id=best["id"],
+        download_url=f"{CF_WEB_API}/mods/{int(mod_id)}/files/{best['id']}/download",
+        updated=best.get("dateCreated", ""),
+    )
+
+
+def cf_get_public(inst, ids, settings):
+    from concurrent.futures import ThreadPoolExecutor
+    pre = bool(settings.get("includePrerelease"))
+
+    def one(mod_id):
+        try:
+            return mod_id, cf_public_latest(inst, mod_id, pre), None
+        except UserError as err:
+            return mod_id, None, err
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rows = list(pool.map(one, [str(i) for i in ids]))
+    errors = [err for _, _, err in rows if err]
+    if errors and len(errors) == len(rows):
+        raise errors[0]
+    return {mod_id: res for mod_id, res, _ in rows if res}
+
+
 def cf_get(inst, ids, settings):
+    if not (settings.get("curseforgeApiKey") or "").strip():
+        return cf_get_public(inst, ids, settings)
     pre = bool(settings.get("includePrerelease"))
     data = http(f"{CF_API}/mods", data={"modIds": [int(i) for i in ids]}, headers=cf_headers(settings))
     return {str(m["id"]): cf_result(m, inst, pre) for m in data.get("data") or []}
@@ -1005,12 +1050,13 @@ def install_result(inst: dict, state: dict, res: dict, *, source="installed") ->
         "id": record_id,
         "provider": res["provider"],
         "externalId": res["externalId"],
-        "name": res["name"],
-        "author": res["author"],
+        # Keyless CurseForge results carry no project metadata: keep the old one.
+        "name": res["name"] or (old or {}).get("name", ""),
+        "author": res["author"] or (old or {}).get("author", ""),
         "version": res["version"],
         "releaseId": res["releaseId"],
-        "url": res["url"],
-        "thumbnail": res.get("thumbnail", ""),
+        "url": res["url"] or (old or {}).get("url", ""),
+        "thumbnail": res.get("thumbnail") or (old or {}).get("thumbnail", ""),
         "folders": new_names,
         "source": source,
         "ignored": bool(old and old.get("ignored")),
@@ -1394,9 +1440,6 @@ def check_updates(inst: dict, state: dict, settings: dict) -> list[str]:
     for provider, ids in by_provider.items():
         if provider not in PROVIDERS:
             continue
-        if provider == "curseforge" and not (settings.get("curseforgeApiKey") or "").strip():
-            errors.append("CurseForge-Addons: ohne eigenen API-Key keine Update-Prüfung. Key in den Einstellungen setzen oder weiter über die CurseForge-App aktualisieren.")
-            continue
         try:
             got = {}
             chunk = 50
@@ -1553,7 +1596,7 @@ def cmd_update(args, settings):
                 if rec["provider"] == "url":
                     raise UserError("Direkt-Link-Addons haben keine Update-Quelle.")
                 install_result(inst, state, res, source=rec.get("source", "installed"))
-                done.append(res["name"])
+                done.append(rec["name"])
             except UserError as err:
                 failed.append(f"{rec['name']}: {err}")
             save_state(state)

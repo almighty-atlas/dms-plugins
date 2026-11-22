@@ -53,7 +53,7 @@ PluginSettings {
         wrapMode: Text.WordWrap
         color: Theme.surfaceVariantText
         font.pixelSize: Theme.fontSizeSmall
-        text: "WowUp Hub, TukUI und GitHub funktionieren ohne Konto. CurseForge-Suche und -Updates brauchen einen eigenen API-Key von console.curseforge.com."
+        text: "WowUp Hub, TukUI und GitHub funktionieren ohne Konto. CurseForge-Updates gehen ohne Key; Suche, Links und Erkennen brauchen einen eigenen API-Key von console.curseforge.com."
     }
 
     StringSetting {

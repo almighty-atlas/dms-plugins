@@ -40,10 +40,10 @@ dms ipc call plugin-scan reload wowAddons
 | WowUp Hub (`hub.wowup.io`) | no | yes | yes |
 | TukUI (`api.tukui.org`) | no | yes (ElvUI, Tukui) | yes |
 | GitHub releases | no (optional token against the 60 req/h limit) | via link | yes |
-| CurseForge (`api.curseforge.com`) | **own API key** (console.curseforge.com) | yes | yes |
+| CurseForge (`api.curseforge.com`) | **own API key** for search (console.curseforge.com); updates work without | yes | yes |
 | Direct ZIP link | no | via link | no |
 
-**CurseForge app:** addons installed with the CurseForge app (AppImage or Flatpak) are taken over automatically from `~/.config/CurseForge/agent/GameInstances/AddonGameInstance.json` (project, file and folders, no network). The list follows the app whenever that file changes; once this plugin updates an addon, the newer file wins. Checking those addons for updates needs your own CurseForge API key; without one, keep updating them in the app.
+**CurseForge app:** addons installed with the CurseForge app (AppImage or Flatpak) are taken over automatically from `~/.config/CurseForge/agent/GameInstances/AddonGameInstance.json` (project, file and folders, no network). The list follows the app whenever that file changes; once this plugin updates an addon, the newer file wins. Update checks and updates for CurseForge addons work without an API key through the website's per-project files endpoint (`www.curseforge.com/api/v1/mods/{id}/files`, one request per addon); search, links and TOC matching still need your own key.
 
 WowInterface is not supported yet. Unlike WoWDeck, no CurseForge key is bundled.
 

@@ -171,6 +171,28 @@ class BackendTest(unittest.TestCase):
             self.w.import_curseforge_app(self.inst, state)
             self.assertEqual(records["curseforge:334372"]["releaseId"], "200")
 
+    def test_curseforge_update_check_without_key(self):
+        files = {"data": [
+            {"id": 300, "displayName": "Foo-1.3.zip", "releaseType": 2, "gameVersionTypeIds": [517], "dateCreated": "c"},
+            {"id": 250, "displayName": "Foo-1.2.zip", "releaseType": 1, "gameVersionTypeIds": [67408], "dateCreated": "b"},
+            {"id": 200, "displayName": "Foo-1.1.zip", "releaseType": 1, "gameVersionTypeIds": [517], "dateCreated": "a"},
+        ]}
+        state = self.w.load_state()
+        records = self.w.inst_state(state, self.inst)["addons"]
+        records["curseforge:42"] = {
+            "id": "curseforge:42", "provider": "curseforge", "externalId": "42", "name": "Foo",
+            "author": "me", "version": "1.0", "releaseId": "100", "url": "u", "folders": ["Foo"],
+            "source": "cfapp", "latest": None,
+        }
+        with mock.patch.object(self.w, "http", return_value=files) as http:
+            self.assertEqual(self.w.check_updates(self.inst, state, self.settings), [])
+            res = self.w.cf_get(self.inst, ["42"], self.settings)["42"]
+        self.assertTrue(http.call_args[0][0].startswith(self.w.CF_WEB_API + "/mods/42/files"))
+        self.assertNotIn("headers", http.call_args.kwargs, "no API key sent")
+        latest = records["curseforge:42"]["latest"]
+        self.assertEqual((latest["releaseId"], latest["version"]), ("200", "Foo-1.1"), "flavor and release type filtered")
+        self.assertEqual(res["downloadUrl"], f"{self.w.CF_WEB_API}/mods/42/files/200/download")
+
     def test_main_always_prints_json(self):
         buf = io.StringIO()
         with mock.patch.object(sys, "stdout", buf):
