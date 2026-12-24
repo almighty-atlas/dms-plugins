@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Common
+import qs.Services
 
 // Talks to backend/wowaddons.py; one JSON object per call.
 Item {
@@ -18,6 +19,10 @@ Item {
         return decodeURIComponent(Qt.resolvedUrl("../backend/wowaddons.py").toString().replace(/^file:\/\//, "").replace(/\?.*$/, ""));
     }
 
+    readonly property bool notifyUpdates: flag("notifyUpdates", true)
+    readonly property bool autoUpdate: flag("autoUpdate", false)
+    readonly property bool globalPrerelease: flag("includePrerelease", false)
+
     property var installations: []
     property string selectedId: ""
     readonly property var selected: {
@@ -28,7 +33,9 @@ Item {
     }
 
     property var addons: []
-    property var counts: ({ total: 0, managed: 0, updates: 0, folders: 0 })
+    property var trash: []
+    property string gameVersion: ""
+    property var counts: ({ total: 0, managed: 0, updates: 0, problems: 0, folders: 0 })
     property int lastCheck: 0
     property bool listLoaded: false
     property bool installationsLoaded: false
@@ -37,8 +44,13 @@ Item {
     property string resultsFor: ""
     property bool searching: false
 
+    property var changelogs: ({})
+    property var wtf: null
+
     property var pending: ({})
     property int running: 0
+    property int quietRunning: 0
+    property bool checkingAll: false
     readonly property bool busy: running > 0
     property string busyText: ""
     property string message: ""
@@ -54,14 +66,45 @@ Item {
 
     signal listChanged
 
-    function run(args, timeoutMs, label, callback) {
-        running += 1;
-        if (label)
-            busyText = label;
+    function flag(key, fallback) {
+        if (!pluginData || pluginData[key] === undefined || pluginData[key] === null || pluginData[key] === "")
+            return fallback;
+        return pluginData[key] === true || pluginData[key] === "true";
+    }
+
+    function formatBytes(n) {
+        if (!n)
+            return "0 KB";
+        if (n >= 1024 * 1024 * 1024)
+            return (n / 1024 / 1024 / 1024).toFixed(1) + " GB";
+        if (n >= 1024 * 1024)
+            return (n / 1024 / 1024).toFixed(1) + " MB";
+        return Math.max(1, Math.round(n / 1024)) + " KB";
+    }
+
+    function formatDate(seconds) {
+        if (!seconds)
+            return "";
+        return new Date(seconds * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat);
+    }
+
+    // quiet: background work that neither blocks buttons nor shows a status.
+    function run(args, timeoutMs, label, callback, quiet) {
+        if (quiet)
+            quietRunning += 1;
+        else {
+            running += 1;
+            if (label)
+                busyText = label;
+        }
         Proc.runCommand(null, ["python3", scriptPath].concat(args), function (stdout, exitCode) {
-            running = Math.max(0, running - 1);
-            if (running === 0)
-                busyText = "";
+            if (quiet)
+                quietRunning = Math.max(0, quietRunning - 1);
+            else {
+                running = Math.max(0, running - 1);
+                if (running === 0)
+                    busyText = "";
+            }
             var data = null;
             var lines = (stdout || "").trim().split("\n");
             try {
@@ -85,22 +128,34 @@ Item {
         pending = next;
     }
 
-    function applyList(data) {
-        if (!data || !data.addons)
-            return;
-        if (data.installation && data.installation.id !== selectedId)
-            return; // answer for an installation that is no longer shown
-        addons = data.addons;
-        counts = data.counts;
-        lastCheck = data.lastCheck || 0;
-        listLoaded = true;
+    function setInstallationInfo(id, updates, checkedAt) {
         var next = installations.slice();
         for (var i = 0; i < next.length; ++i) {
-            if (next[i].id === data.installation.id) {
-                next[i] = Object.assign({}, next[i], { updates: data.counts.updates });
+            if (next[i].id === id) {
+                var patch = { updates: updates };
+                if (checkedAt)
+                    patch.lastCheck = checkedAt;
+                next[i] = Object.assign({}, next[i], patch);
             }
         }
         installations = next;
+    }
+
+    function applyList(data) {
+        if (!data || !data.addons)
+            return;
+        if (data.installation && data.installation.id !== selectedId) {
+            setInstallationInfo(data.installation.id, data.counts.updates, data.lastCheck);
+            return; // answer for an installation that is no longer shown
+        }
+        addons = data.addons;
+        trash = data.trash || [];
+        gameVersion = data.gameVersion || "";
+        counts = data.counts;
+        lastCheck = data.lastCheck || 0;
+        listLoaded = true;
+        if (data.installation)
+            setInstallationInfo(data.installation.id, data.counts.updates, data.lastCheck);
         listChanged();
     }
 
@@ -108,8 +163,7 @@ Item {
         if (data.ok) {
             error = "";
             message = data.message || okText || "";
-            var w = (data.errors || []).concat(data.checkErrors || []).concat((data.match && data.match.errors) || []);
-            warnings = w;
+            warnings = (data.errors || []).concat(data.checkErrors || []).concat((data.match && data.match.errors) || []);
         } else {
             error = data.error || "Unbekannter Fehler";
         }
@@ -146,10 +200,14 @@ Item {
         selectedId = id;
         if (changed) {
             addons = [];
+            trash = [];
             results = [];
             resultsFor = "";
+            changelogs = {};
+            wtf = null;
+            gameVersion = "";
             listLoaded = false;
-            counts = { total: 0, managed: 0, updates: 0, folders: 0 };
+            counts = { total: 0, managed: 0, updates: 0, problems: 0, folders: 0 };
         }
         if (service && id && (!pluginData || pluginData.selectedInstallation !== id))
             service.savePluginData(pluginId, "selectedInstallation", id);
@@ -166,36 +224,71 @@ Item {
         if (check)
             args.push("--check");
         var label = match ? "Erkenne manuell installierte Addons…" : check ? "Prüfe auf Updates…" : "";
-        run(args, match ? 180000 : 90000, label, function (data) {
+        run(args, match ? 240000 : 120000, label, function (data) {
             if (data.ok) {
                 applyList(data);
                 if (match && data.match)
-                    data.message = "Erkannt: " + (data.match.cfapp + data.match.hub + data.match.tukui + data.match.curseforge) + " Addon(s).";
+                    data.message = "Erkannt: " + (data.match.cfapp + data.match.hub + data.match.tukui + data.match.wowi + data.match.curseforge) + " Addon(s).";
                 else if (check)
                     data.message = data.counts.updates ? data.counts.updates + " Update(s) verfügbar." : "Alles aktuell.";
             }
-            if (match || check || !data.ok)
+            if (match || check || !data.ok || data.message)
                 report(data);
         });
     }
 
-    // Background check of every installation (bar badge).
-    function checkAll() {
-        installations.forEach(function (inst) {
-            run(["list", "--inst", inst.id, "--check"], 90000, "", function (data) {
-                if (!data.ok)
-                    return;
-                if (inst.id === selectedId)
-                    applyList(data);
-                else {
-                    var next = installations.slice();
-                    for (var i = 0; i < next.length; ++i)
-                        if (next[i].id === inst.id)
-                            next[i] = Object.assign({}, next[i], { updates: data.counts.updates });
-                    installations = next;
-                }
-            });
+    // Background check, one installation after the other (GitHub/CurseForge
+    // limits). Skips installations checked less than maxAgeSec ago.
+    function checkAll(maxAgeSec) {
+        if (checkingAll || !installations.length)
+            return;
+        var now = Date.now() / 1000;
+        var queue = installations.filter(function (i) {
+            return !maxAgeSec || now - (i.lastCheck || 0) >= maxAgeSec;
+        }).map(function (i) {
+            return i.id;
         });
+        if (!queue.length)
+            return;
+        checkingAll = true;
+        var before = totalUpdates;
+        var autoDone = [];
+        var next = function () {
+            if (!queue.length) {
+                checkingAll = false;
+                finishCheckAll(before, autoDone);
+                return;
+            }
+            var id = queue.shift();
+            run(["list", "--inst", id, "--check"], 180000, "", function (data) {
+                if (!data.ok) {
+                    next();
+                    return;
+                }
+                applyList(data);
+                if (!autoUpdate || !data.counts.updates) {
+                    next();
+                    return;
+                }
+                run(["update", "--inst", id, "--all"], 1800000, "", function (upd) {
+                    if (upd.ok) {
+                        applyList(upd);
+                        autoDone = autoDone.concat(upd.updated || []);
+                        if ((upd.errors || []).length)
+                            ToastService.showWarning("WoW Addons: Auto-Update mit Fehlern", upd.errors.join("\n"));
+                    }
+                    next();
+                }, true);
+            }, true);
+        };
+        next();
+    }
+
+    function finishCheckAll(before, autoDone) {
+        if (autoDone.length)
+            ToastService.showInfo("WoW Addons: " + autoDone.length + " Addon(s) automatisch aktualisiert", autoDone.join(", "));
+        if (notifyUpdates && totalUpdates > before)
+            ToastService.showInfo("WoW Addons: " + totalUpdates + " Update(s) verfügbar", "");
     }
 
     function mutate(key, args, label, timeoutMs) {
@@ -208,6 +301,7 @@ Item {
             if (data.ok) {
                 applyList(data);
                 markInstalled();
+                changelogs = {};
             }
             report(data);
         });
@@ -218,7 +312,7 @@ Item {
     }
 
     function updateAll() {
-        mutate("__all__", ["update", "--inst", selectedId, "--all"], "Aktualisiere alle Addons…", 900000);
+        mutate("__all__", ["update", "--inst", selectedId, "--all"], "Aktualisiere alle Addons…", 1800000);
     }
 
     function removeAddon(addon) {
@@ -233,6 +327,18 @@ Item {
         mutate(addon.id, on ? ["ignore", "--inst", selectedId, "--id", addon.id] : ["ignore", "--inst", selectedId, "--id", addon.id, "--off"], "");
     }
 
+    function setChannel(addon, mode) {
+        mutate(addon.id, ["channel", "--inst", selectedId, "--id", addon.id, "--mode", mode], "Prüfe " + addon.name + "…", 120000);
+    }
+
+    function restoreTrash(entry) {
+        mutate("trash:" + entry.id, ["restore", "--inst", selectedId, "--id", entry.id], "Stelle " + entry.name + " wieder her…");
+    }
+
+    function purgeTrash(entry) {
+        mutate("trash:" + entry.id, ["purge", "--inst", selectedId, "--id", entry.id], "");
+    }
+
     function installResult(res) {
         mutate(res.id, ["install", "--inst", selectedId, "--provider", res.provider, "--id", res.externalId], "Installiere " + res.name + "…");
     }
@@ -241,6 +347,65 @@ Item {
         if (!url || !url.trim())
             return;
         mutate("__url__", ["install", "--inst", selectedId, "--url", url.trim()], "Installiere von Link…");
+    }
+
+    function exportList() {
+        mutate("__export__", ["export", "--inst", selectedId], "Exportiere…", 60000);
+    }
+
+    function importList(path) {
+        if (!path || !path.trim())
+            return;
+        mutate("__import__", ["import", "--inst", selectedId, "--file", path.trim()], "Installiere Addons aus der Liste…", 3600000);
+    }
+
+    function copyTo(targetId) {
+        if (!targetId)
+            return;
+        mutate("__copy__", ["copy", "--inst", selectedId, "--to", targetId], "Übertrage Addons…", 3600000);
+    }
+
+    function loadWtf() {
+        if (!selectedId)
+            return;
+        var id = selectedId;
+        run(["wtf", "--inst", id], 30000, "", function (data) {
+            if (data.ok && id === selectedId)
+                wtf = data.wtf;
+        }, true);
+    }
+
+    function backupWtf() {
+        if (pending.__wtf__)
+            return;
+        var id = selectedId;
+        setPending("__wtf__", true);
+        clearMessages();
+        run(["wtf", "--inst", id, "--backup"], 600000, "Sichere WTF-Ordner…", function (data) {
+            setPending("__wtf__", false);
+            if (data.ok && id === selectedId)
+                wtf = data.wtf;
+            report(data);
+        });
+    }
+
+    function setChangelog(id, value) {
+        var next = Object.assign({}, changelogs);
+        next[id] = value;
+        changelogs = next;
+    }
+
+    function loadChangelog(addon) {
+        var current = changelogs[addon.id];
+        if (current && (current.loading || current.text))
+            return;
+        var inst = selectedId;
+        setChangelog(addon.id, { loading: true });
+        run(["changelog", "--inst", inst, "--id", addon.id], 60000, "", function (data) {
+            if (inst !== selectedId)
+                return;
+            setChangelog(addon.id, data.ok ? { text: data.text, version: data.version } : { error: data.error });
+        }, true);
     }
 
     function search(provider, query, featured) {
@@ -255,7 +420,7 @@ Item {
         searching = true;
         resultsFor = key;
         error = "";
-        run(args, 60000, "", function (data) {
+        run(args, 90000, "", function (data) {
             if (key !== resultsFor)
                 return; // a newer search replaced this one
             searching = false;
@@ -265,7 +430,7 @@ Item {
                 results = [];
                 report(data);
             }
-        });
+        }, true);
     }
 
     function markInstalled() {

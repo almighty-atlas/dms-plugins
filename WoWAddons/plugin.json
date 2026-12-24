@@ -2,7 +2,7 @@
   "id": "wowAddons",
   "name": "WoW Addons",
   "description": "Discover, install, update and roll back World of Warcraft addons from the DankBar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "almighty-atlas",
   "type": "widget",
   "capabilities": [

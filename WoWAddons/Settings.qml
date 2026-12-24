@@ -11,6 +11,7 @@ PluginSettings {
     pluginId: "wowAddons"
 
     property string backupInfo: ""
+    property bool confirmClear: false
 
     function backendPath() {
         var dir = root.pluginService && root.pluginService.getPluginPath ? root.pluginService.getPluginPath("wowAddons") : "";
@@ -53,13 +54,13 @@ PluginSettings {
         wrapMode: Text.WordWrap
         color: Theme.surfaceVariantText
         font.pixelSize: Theme.fontSizeSmall
-        text: "WowUp Hub, TukUI und GitHub funktionieren ohne Konto. CurseForge-Updates gehen ohne Key; Suche, Links und Erkennen brauchen einen eigenen API-Key von console.curseforge.com."
+        text: "WowUp Hub, WowInterface, TukUI und GitHub funktionieren ohne Konto. CurseForge-Updates und -Changelogs gehen ohne Key; Suche, Links und Erkennen brauchen einen eigenen API-Key von console.curseforge.com."
     }
 
     StringSetting {
         settingKey: "curseforgeApiKey"
         label: "CurseForge API-Key"
-        description: "Optional. Wird nur an api.curseforge.com gesendet."
+        description: "Optional. Key aus console.curseforge.com (nicht das Author-Token). Wird nur an api.curseforge.com gesendet."
         placeholder: "$2a$10$…"
         defaultValue: ""
     }
@@ -75,7 +76,7 @@ PluginSettings {
     ToggleSetting {
         settingKey: "includePrerelease"
         label: "Beta-/Alpha-Versionen"
-        description: "Vorabversionen bei Suche und Updates berücksichtigen."
+        description: "Vorabversionen bei Suche und Updates berücksichtigen. Pro Addon im aufgeklappten Eintrag änderbar."
         defaultValue: false
     }
 
@@ -128,6 +129,27 @@ PluginSettings {
         defaultValue: "6"
     }
 
+    ToggleSetting {
+        settingKey: "notifyUpdates"
+        label: "Benachrichtigen"
+        description: "Hinweis einblenden, wenn die automatische Prüfung neue Updates findet."
+        defaultValue: true
+    }
+
+    ToggleSetting {
+        settingKey: "autoUpdate"
+        label: "Automatisch aktualisieren"
+        description: "Gefundene Updates direkt installieren (ignorierte Addons ausgenommen). Jede Version bleibt für „Zurückrollen“ gesichert; im laufenden Spiel wirkt ein Update erst nach /reload."
+        defaultValue: false
+    }
+
+    ToggleSetting {
+        settingKey: "wtfBackupBeforeUpdate"
+        label: "WTF vor „Alle aktualisieren“ sichern"
+        description: "Sichert Einstellungen und SavedVariables als ZIP, bevor mehrere Addons aktualisiert werden (letzte 5 bleiben)."
+        defaultValue: true
+    }
+
     StyledText {
         width: parent.width
         text: "Sicherungen"
@@ -141,14 +163,29 @@ PluginSettings {
         wrapMode: Text.WordWrap
         color: Theme.surfaceVariantText
         font.pixelSize: Theme.fontSizeSmall
-        text: "Vor jedem Update/Entfernen wird der vorherige Stand gesichert (eine Version pro Addon, für „Zurückrollen“). " + root.backupInfo
+        text: "Vor jedem Update/Entfernen wird der vorherige Stand gesichert (eine Version pro Addon, für „Zurückrollen“ und den Papierkorb). WTF-Sicherungen bleiben hiervon unberührt. " + root.backupInfo
     }
 
     DButton {
-        text: "Alle Sicherungen löschen"
+        text: root.confirmClear ? "Wirklich alle löschen? Papierkorb und Zurückrollen gehen verloren" : "Alle Sicherungen löschen"
         iconName: "delete_sweep"
-        variant: "tonal"
+        variant: root.confirmClear ? "filled" : "tonal"
         danger: true
-        onClicked: root.loadBackups(true)
+        onClicked: {
+            if (!root.confirmClear) {
+                root.confirmClear = true;
+                confirmReset.restart();
+                return;
+            }
+            root.confirmClear = false;
+            root.loadBackups(true);
+        }
+    }
+
+    Timer {
+        id: confirmReset
+
+        interval: 5000
+        onTriggered: root.confirmClear = false
     }
 }

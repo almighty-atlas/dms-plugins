@@ -2,9 +2,12 @@
 """Backend of the DMS "WoW Addons" plugin.
 
 Detects World of Warcraft installations, lists installed addons, searches
-WowUp Hub / CurseForge / TukUI / GitHub and installs, updates, removes and
-rolls back addons. Python standard library only; every command prints one
-JSON object on stdout ({"ok": true, ...} or {"ok": false, "error": "..."}).
+WowUp Hub / CurseForge / TukUI / WowInterface / GitHub and installs, updates,
+removes and rolls back addons. Python standard library only; every command
+prints one JSON object on stdout ({"ok": true, ...} or {"ok": false, "error": "..."}).
+
+Network requests never run while the state lock is held: commands fetch
+first, then take the lock, reload the state and apply their result.
 
 The WowUp fingerprint algorithm and the client/provider tables follow
 WowUp (GPL-3.0) as adapted by WoWDeck (https://github.com/sigboe/wowdeck).
@@ -16,6 +19,7 @@ import argparse
 import fcntl
 import hashlib
 import html
+import http.client as httpclient
 import json
 import os
 import re
@@ -27,25 +31,35 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PLUGIN_ID = "wowAddons"
 USER_AGENT = f"dms-wowaddons/{VERSION}"
 
 HUB_API = "https://hub.wowup.io"
 HUB_WEB = "https://wowup.io"
 CF_API = "https://api.curseforge.com/v1"
-# The website's own API: no key, files of one project only. Used for update
-# checks and downloads when no API key is set.
+# The website's own API: no key, files and changelog of one project only.
+# Used for update checks, downloads and changelogs when no API key is set.
 CF_WEB_API = "https://www.curseforge.com/api/v1"
 TUKUI_API = "https://api.tukui.org/v1/addons"
+WOWI_API = "https://api.mmoui.com/v3/game/WOW"
+WOWI_WEB = "https://www.wowinterface.com"
 GH_API = "https://api.github.com"
 
-MAX_DOWNLOAD = 300 * 1024 * 1024
-MAX_UNPACKED = 1024 * 1024 * 1024
+# Voice packs (Spoken German Audio …) ship 500+ MB of already compressed audio.
+MAX_DOWNLOAD = 2 * 1024 * 1024 * 1024
+MAX_UNPACKED = 4 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
+MAX_IMPORT = 500
+MAX_DEPS = 40
+CF_REQUIRED = 3  # CurseForge relationType "RequiredDependency"
 HTTP_TIMEOUT = 30
+WTF_KEEP = 5
+LOCK_WAIT = 120
 
 # folder, label, WowUp Hub game type, CurseForge gameVersionTypeId,
 # BigWigs packager flavors (release.json), preferred TOC suffixes
@@ -64,11 +78,21 @@ CLIENTS = [
     ("_classic_titan_", "Titan Reforged", "wotlk", 81212, ["wrath"], ["wrath", "wotlkc"]),
 ]
 CLIENT_BY_FOLDER = {c[0]: c for c in CLIENTS}
-ALL_FLAVOR_WORDS = ["mainline", "classic", "vanilla", "bcc", "tbc", "wrath", "wotlk", "cata", "mists", "forever", "era"]
+ALL_FLAVOR_WORDS = ["mainline", "classic", "vanilla", "bcc", "tbc", "wrath", "wotlk", "wotlkc", "cata", "mists", "forever", "era"]
+# Fallback when a flavor folder has no .flavor.info (product code in .build.info).
+PRODUCTS = {
+    "_retail_": "wow", "_ptr_": "wowt", "_xptr_": "wowxptr", "_beta_": "wow_beta",
+    "_classic_": "wow_classic", "_classic_ptr_": "wow_classic_ptr", "_classic_era_": "wow_classic_era",
+    "_classic_era_ptr_": "wow_classic_era_ptr", "_forever_": "wowf",
+}
 
 
 class UserError(Exception):
     """An error whose message is shown to the user as is."""
+
+
+class KeyRejected(UserError):
+    """CurseForge refused the configured API key (HTTP 401/403)."""
 
 
 # --------------------------------------------------------------------------
@@ -84,6 +108,7 @@ DATA_DIR = Path(os.environ.get("WOWADDONS_DATA_DIR") or (xdg("XDG_DATA_HOME", ".
 CACHE_DIR = Path(os.environ.get("WOWADDONS_CACHE_DIR") or (xdg("XDG_CACHE_HOME", ".cache") / "dms-wowaddons"))
 STATE_FILE = DATA_DIR / "state.json"
 BACKUP_DIR = DATA_DIR / "backups"
+WTF_DIR = DATA_DIR / "wtf"
 LOCK_FILE = DATA_DIR / "lock"
 
 
@@ -110,6 +135,13 @@ def load_settings() -> dict:
     return settings
 
 
+def setting_on(settings: dict, key: str, default: bool) -> bool:
+    value = settings.get(key, default)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def custom_paths(settings: dict) -> list[str]:
     raw = settings.get("customPaths") or []
     if isinstance(raw, str):
@@ -124,18 +156,19 @@ def custom_paths(settings: dict) -> list[str]:
 
 
 class Locked:
-    """Exclusive lock for commands that change files or state."""
+    """Exclusive lock for the short phase that changes files or state."""
 
     def __enter__(self):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.fh = open(LOCK_FILE, "w")
-        deadline = time.time() + 60
+        deadline = time.time() + LOCK_WAIT
         while True:
             try:
                 fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except BlockingIOError:
                 if time.time() > deadline:
+                    self.fh.close()
                     raise UserError("Eine andere Addon-Aktion läuft noch.")
                 time.sleep(0.2)
 
@@ -148,6 +181,7 @@ def load_state() -> dict:
     try:
         state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         if isinstance(state, dict) and isinstance(state.get("installs"), dict):
+            state.setdefault("fingerprints", {})
             return state
     except (OSError, ValueError):
         pass
@@ -170,8 +204,31 @@ def inst_state(state: dict, inst: dict) -> dict:
 # --------------------------------------------------------------------------
 # http
 
+SECRET_HEADERS = {"authorization", "x-api-key"}
 
-def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, timeout=HTTP_TIMEOUT):
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """No https -> http downgrade; credentials never follow to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old, nxt = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(new.full_url)
+        if old.scheme == "https" and nxt.scheme != "https":
+            raise UserError(f"Unsichere Weiterleitung von {old.hostname} auf {nxt.scheme}:// abgelehnt.")
+        if (old.hostname or "").lower() != (nxt.hostname or "").lower():
+            for store in (new.headers, new.unredirected_hdrs):
+                for key in [k for k in store if k.lower() in SECRET_HEADERS]:
+                    del store[key]
+        return new
+
+
+OPENER = urllib.request.build_opener(SafeRedirect)
+
+
+def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, timeout=HTTP_TIMEOUT, to_file=None):
+    """GET/POST url. Returns parsed JSON, bytes (raw) or None (written to to_file)."""
     hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     hdrs.update(headers or {})
     body = None
@@ -180,25 +237,35 @@ def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, ti
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body is not None else "GET")
     host = urllib.parse.urlparse(url).hostname or url
+    chunks: list[bytes] = []
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            chunks, size = [], 0
-            while True:
-                chunk = resp.read(1 << 16)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > limit:
-                    raise UserError(f"Download von {host} ist zu groß.")
-                chunks.append(chunk)
-            payload = b"".join(chunks)
+        with OPENER.open(req, timeout=timeout) as resp:
+            size = 0
+            out = open(to_file, "wb") if to_file else None
+            try:
+                while True:
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise UserError(f"Download von {host} ist zu groß.")
+                    if out:
+                        out.write(chunk)
+                    else:
+                        chunks.append(chunk)
+            finally:
+                if out:
+                    out.close()
     except urllib.error.HTTPError as err:
         if err.code in (401, 403) and "curseforge" in host:
-            if "X-Api-Key" in hdrs:
-                raise UserError("CurseForge lehnt den API-Key ab (HTTP %d)." % err.code)
+            if any(k.lower() == "x-api-key" for k in hdrs):
+                raise KeyRejected("CurseForge lehnt den API-Key ab (HTTP %d)." % err.code)
             raise UserError("CurseForge blockt die Anfrage (HTTP %d)." % err.code)
-        if err.code == 403 and "github" in host:
-            raise UserError("GitHub-Limit erreicht (HTTP 403). Optional GitHub-Token in den Einstellungen setzen.")
+        if err.code in (403, 429) and "github" in host:
+            raise UserError(f"GitHub-Limit erreicht (HTTP {err.code}). Optional GitHub-Token in den Einstellungen setzen.")
+        if err.code == 429:
+            raise UserError(f"Zu viele Anfragen an {host} (HTTP 429). Später erneut versuchen.")
         if err.code == 404:
             raise UserError(f"Nicht gefunden: {url}")
         raise UserError(f"{host} antwortet mit HTTP {err.code}.")
@@ -206,6 +273,11 @@ def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, ti
         raise UserError(f"{host} nicht erreichbar: {err.reason}")
     except TimeoutError:
         raise UserError(f"{host} antwortet nicht (Timeout).")
+    except (OSError, httpclient.HTTPException) as err:
+        raise UserError(f"Verbindung zu {host} abgebrochen: {err}")
+    if to_file:
+        return None
+    payload = b"".join(chunks)
     if raw:
         return payload
     try:
@@ -215,10 +287,18 @@ def http(url: str, *, data=None, headers=None, raw=False, limit=MAX_DOWNLOAD, ti
 
 
 def cf_headers(settings: dict) -> dict:
-    key = (settings.get("curseforgeApiKey") or "").strip()
+    key = cf_key(settings)
     if not key:
         raise UserError("CurseForge braucht einen eigenen API-Key (Einstellungen → CurseForge API-Key).")
+    if re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", key, re.I):
+        # Author tokens (authors.curseforge.com) only work for the upload API.
+        raise KeyRejected("Das ist ein CurseForge-Author-Token, kein API-Key. "
+                          "Den API-Key gibt es unter console.curseforge.com (beginnt mit $2a$10$).")
     return {"X-Api-Key": key}
+
+
+def cf_key(settings: dict) -> str:
+    return (settings.get("curseforgeApiKey") or "").strip()
 
 
 def gh_headers(settings: dict) -> dict:
@@ -273,7 +353,7 @@ def flavor_dirs_in(root: Path) -> list[Path]:
 SKIP_DIRS = {
     "windows", "dosdevices", "proc", "sys", "dev", ".git", "node_modules", "cache", "shadercache",
     "temp", "tmp", "system32", "syswow64", "programdata", "users", "common files", "internet explorer",
-    "windows nt", "windows media player", "microsoft", "steamapps/common",
+    "windows nt", "windows media player", "microsoft",
 }
 
 
@@ -324,10 +404,10 @@ def search_roots() -> list[Path]:
 
 
 def walk_for_wow(root: Path, results: dict, deadline: float, max_depth: int = 6) -> None:
-    queue = [(root, 0)]
+    queue = deque([(root, 0)])
     visited = 0
     while queue and time.time() < deadline and visited < 40000:
-        current, depth = queue.pop(0)
+        current, depth = queue.popleft()
         visited += 1
         flavors = flavor_dirs_in(current)
         if flavors:
@@ -411,14 +491,53 @@ def find_installations(settings: dict, use_cache: bool = True) -> list[dict]:
 
 
 def get_installation(settings: dict, inst_id: str) -> dict:
-    for inst in find_installations(settings):
-        if inst["id"] == inst_id:
-            return inst
+    # The id is the flavor folder: describe it directly instead of scanning
+    # the disk (a scan takes up to 8 s once the cache is an hour old).
     p = Path(inst_id)
-    inst = describe_install(p, "custom") if p.is_dir() else None
-    if not inst:
-        raise UserError(f"WoW-Installation nicht gefunden: {inst_id}")
-    return inst
+    if p.is_dir():
+        inst = describe_install(p, "auto")
+        if inst:
+            return inst
+    raise UserError(f"WoW-Installation nicht gefunden: {inst_id}")
+
+
+def game_version(inst: dict) -> str:
+    """Client version (e.g. 11.2.5.63906) from .build.info, '' if unknown."""
+    product = ""
+    try:
+        lines = [l.strip() for l in (Path(inst["id"]) / ".flavor.info").read_text(errors="replace").splitlines()]
+        product = next((l for l in reversed(lines) if l and "!" not in l), "")
+    except OSError:
+        pass
+    product = product or PRODUCTS.get(inst["folder"], "")
+    try:
+        text = (Path(inst["root"]) / ".build.info").read_text(errors="replace")
+    except OSError:
+        return ""
+    rows = [l.split("|") for l in text.splitlines() if l.strip()]
+    if len(rows) < 2:
+        return ""
+    header = [h.split("!")[0].strip().lower() for h in rows[0]]
+    if "version" not in header:
+        return ""
+    vi = header.index("version")
+    pi = header.index("product") if "product" in header else None
+    data = [r for r in rows[1:] if len(r) == len(header)]
+    if pi is None:
+        return data[0][vi] if len(data) == 1 else ""
+    return next((r[vi] for r in data if r[pi] == product and r[vi]), "")
+
+
+def version_key(version: str) -> tuple[int, int] | None:
+    m = re.match(r"^(\d+)\.(\d+)", version or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def interface_key(value: str) -> tuple[int, int] | None:
+    if not value.isdigit() or len(value) < 5:
+        return None
+    n = int(value)
+    return (n // 10000, (n // 100) % 100)
 
 
 # --------------------------------------------------------------------------
@@ -432,7 +551,8 @@ def clean_text(value: str) -> str:
     return re.sub(r"\s{2,}", " ", COLOR_RE.sub("", value or "").replace("||", "|")).strip()
 
 
-def pick_toc(folder: Path, inst: dict) -> Path | None:
+def pick_toc(folder: Path, inst: dict) -> tuple[Path | None, bool]:
+    """The TOC the client loads, and whether the client loads it at all."""
     name = folder.name.lower()
     tocs = {}
     try:
@@ -440,21 +560,23 @@ def pick_toc(folder: Path, inst: dict) -> Path | None:
             if entry.is_file() and entry.name.lower().endswith(".toc"):
                 tocs[entry.name.lower()[:-4]] = Path(entry.path)
     except OSError:
-        return None
+        return None, False
     if not tocs:
-        return None
+        return None, False
     client = CLIENT_BY_FOLDER.get(inst["folder"])
-    for suffix in (client[5] if client else []):
+    suffixes = client[5] if client else []
+    for suffix in suffixes:
         for sep in ("_", "-"):
             hit = tocs.get(f"{name}{sep}{suffix}")
             if hit:
-                return hit
+                return hit, True
     if name in tocs:
-        return tocs[name]
+        return tocs[name], True
     for stem, path in sorted(tocs.items()):
         if stem.startswith(name):
-            return path
-    return None
+            rest = stem[len(name):].lstrip("_-")
+            return path, rest not in ALL_FLAVOR_WORDS or rest in suffixes
+    return None, False
 
 
 def parse_toc(path: Path) -> dict:
@@ -479,21 +601,50 @@ def toc_list(value: str) -> list[str]:
     return [v.strip() for v in re.split(r"[,\s]+", value or "") if v.strip()]
 
 
+def tree_stats(path: Path) -> tuple[int, int, int]:
+    """(files, bytes, newest mtime in ns) of a folder tree."""
+    files = size = newest = 0
+    stack = [str(path)]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                files += 1
+                size += st.st_size
+                newest = max(newest, st.st_mtime_ns)
+    return files, size, newest
+
+
 def scan_folders(inst: dict) -> dict:
     addons_path = Path(inst["addonsPath"])
     folders: dict = {}
     if not addons_path.is_dir():
         return folders
-    for entry in sorted(os.scandir(addons_path), key=lambda e: e.name.lower()):
+    try:
+        entries = sorted(os.scandir(addons_path), key=lambda e: e.name.lower())
+    except OSError:
+        return folders
+    for entry in entries:
         if entry.name.startswith(".") or not entry.is_dir():
             continue
         folder = Path(entry.path)
-        toc = pick_toc(folder, inst)
+        toc, compatible = pick_toc(folder, inst)
         if not toc:
             continue
         meta = parse_toc(toc)
         deps = toc_list(meta.get("Dependencies", "")) + toc_list(meta.get("RequiredDeps", "")) + toc_list(meta.get("Dependancies", ""))
         title = clean_text(meta.get("Title", "")) or entry.name
+        files, size, newest = tree_stats(folder)
         folders[entry.name] = {
             "name": entry.name,
             "title": title,
@@ -501,13 +652,17 @@ def scan_folders(inst: dict) -> dict:
             "author": clean_text(meta.get("Author", "")),
             "notes": clean_text(meta.get("Notes", "")),
             "interface": meta.get("Interface", ""),
+            "interfaces": toc_list(meta.get("Interface", "")),
             "deps": deps,
             "curseId": meta.get("X-Curse-Project-ID", "").strip(),
             "wowiId": meta.get("X-WoWI-ID", "").strip(),
             "wagoId": meta.get("X-Wago-ID", "").strip(),
             "loadOnDemand": meta.get("LoadOnDemand", "").strip() == "1",
+            "compatible": compatible,
             "toc": str(toc),
-            "mtime": max(entry.stat().st_mtime, toc.stat().st_mtime),
+            "size": size,
+            "sig": f"{files}:{size}:{newest}",
+            "mtime": newest / 1e9,
         }
     return folders
 
@@ -534,6 +689,7 @@ def wowup_fingerprint(folder: Path) -> str:
     file_map = {f.lower(): f for f in files}
     parent = (os.path.dirname(str(folder)) + "/").lower()
     matching: list[str] = []
+    seen: set[str] = set()
     infos = []
     for f in files:
         rel = f.lower().replace(parent, "", 1)
@@ -541,12 +697,14 @@ def wowup_fingerprint(folder: Path) -> str:
             infos.append(f)
         elif BINDINGS_RE.search(rel):
             matching.append(f)
+            seen.add(f)
 
     def process(path: str, depth: int = 0) -> None:
         native = file_map.get(os.path.normpath(path).lower())
-        if not native or native in matching or depth > 40:
+        if not native or native in seen or depth > 40:
             return
         matching.append(native)
+        seen.add(native)
         ext = os.path.splitext(native)[1].lower()
         if ext not in (".toc", ".xml"):
             return
@@ -576,6 +734,7 @@ def wowup_fingerprint(folder: Path) -> str:
 
 
 def fingerprints_for(inst: dict, state: dict, folders: dict, names: list[str]) -> dict:
+    """Cached by a signature over every file (count, size, newest mtime)."""
     cache = state.setdefault("fingerprints", {}).setdefault(inst["id"], {})
     out = {}
     for name in names:
@@ -583,17 +742,28 @@ def fingerprints_for(inst: dict, state: dict, folders: dict, names: list[str]) -
         if not info:
             continue
         hit = cache.get(name)
-        if hit and abs(hit.get("mtime", 0) - info["mtime"]) < 0.001:
+        if hit and hit.get("sig") == info["sig"]:
             out[name] = hit["fp"]
             continue
         fp = wowup_fingerprint(Path(inst["addonsPath"]) / name)
-        cache[name] = {"fp": fp, "mtime": info["mtime"]}
+        cache[name] = {"fp": fp, "sig": info["sig"]}
         out[name] = fp
     return out
 
 
+def prune_fingerprints(inst: dict, state: dict, folders: dict) -> None:
+    cache = state.setdefault("fingerprints", {}).get(inst["id"])
+    if cache:
+        for name in [n for n in cache if n not in folders]:
+            del cache[name]
+
+
 # --------------------------------------------------------------------------
 # providers: shared result shape
+#
+# get(inst, ids, settings) returns {id: result | None | UserError}: None means
+# "no release for this flavor", a UserError that this one id could not be
+# checked (the caller keeps what it knew). A failure of the whole request raises.
 
 
 def strip_html(value: str, limit: int = 400) -> str:
@@ -603,8 +773,26 @@ def strip_html(value: str, limit: int = 400) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+BBCODE_RE = re.compile(r"\[/?(?:b|i|u|s|size|color|font|url|email|img|list|\*|code|quote|indent|center|left|right|highlight)(?:=[^\]]*)?\]", re.I)
+
+
+def html_to_text(value: str, limit: int = 8000) -> str:
+    """Readable plain text from HTML, Markdown or BBCode changelogs."""
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", value or "")
+    t = re.sub(r"(?i)<br\s*/?>", "\n", t)
+    t = re.sub(r"(?i)<li[^>]*>", "\n• ", t)
+    t = re.sub(r"(?i)<h\d[^>]*>", "\n\n", t)
+    t = re.sub(r"(?i)</(p|div|h\d|ul|ol|tr|li)>", "\n", t)
+    t = re.sub(r"<[^>]+>", "", t)
+    t = BBCODE_RE.sub("", html.unescape(t))
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\f\v]+", " ", l).strip() for l in t.split("\n")]
+    t = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
+
+
 def result(provider, external_id, name, *, author="", summary="", version="", downloads=0, url="",
-           thumbnail="", release_id="", download_url="", folders=None, updated="") -> dict:
+           thumbnail="", release_id="", download_url="", folders=None, updated="", deps=None) -> dict:
     return {
         "provider": provider,
         "externalId": str(external_id),
@@ -620,7 +808,18 @@ def result(provider, external_id, name, *, author="", summary="", version="", do
         "downloadUrl": download_url,
         "folders": folders or [],
         "updated": updated,
+        # Required CurseForge project ids; None = not known yet (fetched on install).
+        "deps": deps,
     }
+
+
+def with_prerelease(settings: dict, pre) -> dict:
+    return settings if pre is None else dict(settings, includePrerelease=bool(pre))
+
+
+def effective_prerelease(rec: dict, settings: dict) -> bool:
+    pre = rec.get("prerelease")
+    return bool(settings.get("includePrerelease")) if pre is None else bool(pre)
 
 
 # ---- WowUp Hub
@@ -678,10 +877,17 @@ def hub_featured(inst, which, settings):
     return [r for r in (hub_result(a, inst, pre) for a in items or []) if r]
 
 
+def hub_raw(inst, ids) -> list[dict]:
+    data = http(f"{HUB_API}/addons/batch/{inst['hubType']}", data={"addonIds": [int(i) for i in ids]})
+    return data.get("addons") or []
+
+
 def hub_get(inst, ids, settings):
     pre = bool(settings.get("includePrerelease"))
-    data = http(f"{HUB_API}/addons/batch/{inst['hubType']}", data={"addonIds": [int(i) for i in ids]})
-    return {str(a["id"]): hub_result(a, inst, pre) for a in data.get("addons") or []}
+    out = {str(i): None for i in ids}
+    for a in hub_raw(inst, ids):
+        out[str(a["id"])] = hub_result(a, inst, pre)
+    return out
 
 
 # ---- CurseForge
@@ -708,7 +914,7 @@ def cf_result(mod: dict, inst: dict, prerelease: bool, file=None) -> dict | None
         return None
     authors = ", ".join(a.get("name", "") for a in mod.get("authors") or [])
     logo = (mod.get("logo") or {}).get("thumbnailUrl", "")
-    download = f.get("downloadUrl") or f"https://www.curseforge.com/api/v1/mods/{mod['id']}/files/{f['id']}/download"
+    download = f.get("downloadUrl") or f"{CF_WEB_API}/mods/{mod['id']}/files/{f['id']}/download"
     version = f.get("displayName") or f.get("fileName") or ""
     version = re.sub(r"\.zip$", "", version, flags=re.I)
     return result(
@@ -719,6 +925,8 @@ def cf_result(mod: dict, inst: dict, prerelease: bool, file=None) -> dict | None
         release_id=f["id"], download_url=download,
         folders=[m.get("name") for m in f.get("modules") or [] if m.get("name")],
         updated=f.get("fileDate", ""),
+        deps=[str(d["modId"]) for d in f["dependencies"] if d.get("relationType") == CF_REQUIRED and d.get("modId")]
+        if isinstance(f.get("dependencies"), list) else None,
     )
 
 
@@ -729,9 +937,19 @@ def cf_search(inst, query, settings, sort="2", slug=""):
         params["searchFilter"] = query
     if slug:
         params["slug"] = slug
-    data = http(f"{CF_API}/mods/search?{urllib.parse.urlencode(params)}", headers=cf_headers(settings))
+    headers = cf_headers(settings)
+    try:
+        data = http(f"{CF_API}/mods/search?{urllib.parse.urlencode(params)}", headers=headers)
+    except KeyRejected:
+        # Some keys may read mods and files but are refused /mods/search.
+        raise UserError("CurseForge verweigert die Suche mit diesem API-Key (HTTP 403). "
+                        "Updates und Erkennen funktionieren unabhängig davon.")
     pre = bool(settings.get("includePrerelease"))
     return [r for r in (cf_result(m, inst, pre) for m in data.get("data") or []) if r]
+
+
+def cf_featured(inst, which, settings):
+    return cf_search(inst, "", settings, sort="3" if which == "latest" else "2")
 
 
 def cf_public_latest(inst: dict, mod_id: str, prerelease: bool) -> dict | None:
@@ -755,29 +973,50 @@ def cf_public_latest(inst: dict, mod_id: str, prerelease: bool) -> dict | None:
 
 
 def cf_get_public(inst, ids, settings):
-    from concurrent.futures import ThreadPoolExecutor
     pre = bool(settings.get("includePrerelease"))
 
     def one(mod_id):
         try:
-            return mod_id, cf_public_latest(inst, mod_id, pre), None
+            return mod_id, cf_public_latest(inst, mod_id, pre)
         except UserError as err:
-            return mod_id, None, err
+            return mod_id, err
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         rows = list(pool.map(one, [str(i) for i in ids]))
-    errors = [err for _, _, err in rows if err]
-    if errors and len(errors) == len(rows):
-        raise errors[0]
-    return {mod_id: res for mod_id, res, _ in rows if res}
+    if rows and all(isinstance(v, UserError) for _, v in rows):
+        raise rows[0][1]
+    return dict(rows)
+
+
+def required_deps(res: dict) -> list[tuple[str, str]]:
+    """(CurseForge project id, name) of every addon the release requires.
+
+    Only CurseForge declares dependencies. Keyed results carry them; keyless
+    ones ask the website API, which needs no key for this either.
+    """
+    if res.get("provider") != "curseforge":
+        return []
+    if res.get("deps") is not None:
+        return [(str(i), "") for i in res["deps"]]
+    data = http(f"{CF_WEB_API}/mods/{int(res['externalId'])}/files/{int(res['releaseId'])}/dependencies"
+                "?index=0&pageSize=50")
+    return [(str(d["id"]), clean_text(d.get("name") or "")) for d in data.get("data") or []
+            if d.get("type") == "RequiredDependency" and d.get("id")]
 
 
 def cf_get(inst, ids, settings):
-    if not (settings.get("curseforgeApiKey") or "").strip():
+    if not cf_key(settings):
         return cf_get_public(inst, ids, settings)
     pre = bool(settings.get("includePrerelease"))
-    data = http(f"{CF_API}/mods", data={"modIds": [int(i) for i in ids]}, headers=cf_headers(settings))
-    return {str(m["id"]): cf_result(m, inst, pre) for m in data.get("data") or []}
+    try:
+        data = http(f"{CF_API}/mods", data={"modIds": [int(i) for i in ids]}, headers=cf_headers(settings))
+    except KeyRejected:
+        # A bad key must not block updates: the website API needs none.
+        return cf_get_public(inst, ids, settings)
+    out = {str(i): None for i in ids}
+    for m in data.get("data") or []:
+        out[str(m["id"])] = cf_result(m, inst, pre)
+    return out
 
 
 # ---- TukUI
@@ -800,9 +1039,13 @@ def tukui_all():
     return addons
 
 
+def tukui_key(a: dict) -> str:
+    return str(a.get("slug") or a.get("id") or "")
+
+
 def tukui_result(a: dict) -> dict:
     return result(
-        "tukui", a.get("slug") or a.get("id"), a.get("name", ""), author=a.get("author", ""),
+        "tukui", tukui_key(a), a.get("name", ""), author=a.get("author", ""),
         summary=strip_html(a.get("small_desc", "")), version=a.get("version", ""),
         url=a.get("web_url", ""), thumbnail=a.get("logo_square_url") or a.get("logo_url") or "",
         release_id=a.get("version", ""), download_url=a.get("url", ""), folders=a.get("directories") or [],
@@ -812,12 +1055,106 @@ def tukui_result(a: dict) -> dict:
 
 def tukui_search(inst, query, settings):
     q = (query or "").lower()
-    return [tukui_result(a) for a in tukui_all() if not q or q in a.get("name", "").lower() or q in (a.get("slug") or "")]
+    return [tukui_result(a) for a in tukui_all() if not q or q in a.get("name", "").lower() or q in tukui_key(a).lower()]
+
+
+def tukui_featured(inst, which, settings):
+    return tukui_search(inst, "", settings)
 
 
 def tukui_get(inst, ids, settings):
-    wanted = set(map(str, ids))
-    return {str(a.get("slug")): tukui_result(a) for a in tukui_all() if str(a.get("slug")) in wanted}
+    out = {str(i): None for i in ids}
+    for a in tukui_all():
+        if tukui_key(a) in out:
+            out[tukui_key(a)] = tukui_result(a)
+    return out
+
+
+# ---- WowInterface (api.mmoui.com, no key)
+
+
+def wowi_list() -> list[dict]:
+    cache = CACHE_DIR / "wowi.json"
+    try:
+        data = json.loads(cache.read_text())
+        if time.time() - data["at"] < 6 * 3600:
+            return data["addons"]
+    except (OSError, ValueError, KeyError):
+        pass
+    addons = http(f"{WOWI_API}/filelist.json", limit=64 * 1024 * 1024, timeout=60)
+    if not isinstance(addons, list):
+        raise UserError("WowInterface lieferte keine gültige Liste.")
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"at": time.time(), "addons": addons}))
+    except OSError:
+        pass
+    return addons
+
+
+def wowi_date(ms) -> str:
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ms) / 1000))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+def wowi_fits(inst: dict, entry: dict) -> bool:
+    """Retail hides entries only marked for old or classic versions."""
+    if inst["hubType"] != "retail":
+        return True
+    majors = []
+    for c in entry.get("UICompatibility") or []:
+        m = re.match(r"^(\d+)", str(c.get("version", "")))
+        if m:
+            majors.append(int(m.group(1)))
+    return not majors or max(majors) >= 10
+
+
+def wowi_list_result(e: dict) -> dict:
+    thumbs = e.get("UIIMG_Thumbs") or []
+    return result(
+        "wowi", e.get("UID", ""), e.get("UIName", ""), author=e.get("UIAuthorName", ""),
+        version=e.get("UIVersion", ""), downloads=int(e.get("UIDownloadTotal") or 0),
+        url=e.get("UIFileInfoURL") or f"{WOWI_WEB}/downloads/info{e.get('UID', '')}",
+        thumbnail=thumbs[0] if thumbs else "", release_id=e.get("UIDate", ""),
+        folders=e.get("UIDir") or [], updated=wowi_date(e.get("UIDate")),
+    )
+
+
+def wowi_search(inst, query, settings):
+    q = (query or "").strip().lower()
+    hits = [e for e in wowi_list() if wowi_fits(inst, e) and (not q or q in (e.get("UIName") or "").lower())]
+    hits.sort(key=lambda e: int(e.get("UIDownloadTotal") or 0), reverse=True)
+    return [wowi_list_result(e) for e in hits[:30]]
+
+
+def wowi_featured(inst, which, settings):
+    entries = [e for e in wowi_list() if wowi_fits(inst, e)]
+    key = (lambda e: int(e.get("UIDate") or 0)) if which == "latest" else (lambda e: int(e.get("UIDownloadMonthly") or 0))
+    entries.sort(key=key, reverse=True)
+    return [wowi_list_result(e) for e in entries[:40]]
+
+
+def wowi_details(ids) -> list[dict]:
+    clean = [str(int(i)) for i in ids]
+    data = http(f"{WOWI_API}/filedetails/{','.join(clean)}.json")
+    return data if isinstance(data, list) else []
+
+
+def wowi_get(inst, ids, settings):
+    out = {str(i): None for i in ids}
+    for d in wowi_details(ids):
+        uid = str(d.get("UID", ""))
+        if uid not in out or not d.get("UIDownload"):
+            continue
+        out[uid] = result(
+            "wowi", uid, d.get("UIName", ""), author=d.get("UIAuthorName", ""),
+            summary=strip_html(BBCODE_RE.sub("", d.get("UIDescription", ""))), version=d.get("UIVersion", ""),
+            downloads=int(d.get("UIHitCount") or 0), url=f"{WOWI_WEB}/downloads/info{uid}",
+            release_id=d.get("UIDate", ""), download_url=d.get("UIDownload", ""), updated=wowi_date(d.get("UIDate")),
+        )
+    return out
 
 
 # ---- GitHub
@@ -853,15 +1190,17 @@ def gh_asset_for(release: dict, inst: dict, settings: dict):
     for a in candidates:
         if words(a["name"]) & set(flavors):
             return a
-    others = set(ALL_FLAVOR_WORDS) - set(flavors) - {"classic"} if "classic" in flavors else set(ALL_FLAVOR_WORDS) - set(flavors)
+    others = set(ALL_FLAVOR_WORDS) - set(flavors)
+    if "classic" in flavors:
+        others -= {"classic"}
     neutral = [a for a in candidates if not (words(a["name"]) & others)]
     return (neutral or candidates)[0]
 
 
 def gh_result(owner: str, repo: str, inst: dict, settings: dict) -> dict:
     pre = bool(settings.get("includePrerelease"))
-    releases = http(f"{GH_API}/repos/{owner}/{repo}/releases?per_page=10", headers=gh_headers(settings))
-    for rel in releases:
+    releases = http(f"{GH_API}/repos/{owner}/{repo}/releases?per_page=30", headers=gh_headers(settings))
+    for rel in releases if isinstance(releases, list) else []:
         if rel.get("draft") or (rel.get("prerelease") and not pre):
             continue
         asset = gh_asset_for(rel, inst, settings)
@@ -881,16 +1220,17 @@ def gh_get(inst, ids, settings):
         owner, _, repo = ext_id.partition("/")
         try:
             out[ext_id] = gh_result(owner, repo, inst, settings)
-        except UserError:
-            out[ext_id] = None
+        except UserError as err:
+            out[ext_id] = err
     return out
 
 
 PROVIDERS = {
-    "hub": {"label": "WowUp Hub", "search": hub_search, "get": hub_get},
-    "curseforge": {"label": "CurseForge", "search": cf_search, "get": cf_get},
-    "tukui": {"label": "TukUI", "search": tukui_search, "get": tukui_get},
-    "github": {"label": "GitHub", "search": None, "get": gh_get},
+    "hub": {"label": "WowUp Hub", "search": hub_search, "featured": hub_featured, "get": hub_get},
+    "curseforge": {"label": "CurseForge", "search": cf_search, "featured": cf_featured, "get": cf_get},
+    "tukui": {"label": "TukUI", "search": tukui_search, "featured": tukui_featured, "get": tukui_get},
+    "wowi": {"label": "WowInterface", "search": wowi_search, "featured": wowi_featured, "get": wowi_get},
+    "github": {"label": "GitHub", "search": None, "featured": None, "get": gh_get},
 }
 
 
@@ -898,6 +1238,8 @@ def provider_get_one(inst, provider, ext_id, settings) -> dict:
     if provider not in PROVIDERS:
         raise UserError(f"Unbekannte Quelle: {provider}")
     hit = PROVIDERS[provider]["get"](inst, [ext_id], settings).get(str(ext_id))
+    if isinstance(hit, UserError):
+        raise hit
     if not hit:
         raise UserError(f"Keine passende Version für {inst['flavor']} gefunden.")
     return hit
@@ -942,7 +1284,9 @@ def safe_extract(archive: Path, target: Path) -> None:
 def addon_dirs_in(base: Path) -> list[Path]:
     """Folders in base that hold a TOC of their own name; descends wrapper dirs."""
     for _ in range(3):
-        dirs = [p for p in sorted(base.iterdir()) if p.is_dir() and not p.name.startswith(("_", "."))]
+        # Addons may start with "_" or "!" (_NPCScan, !BugGrabber); only
+        # macOS metadata and hidden folders are skipped.
+        dirs = [p for p in sorted(base.iterdir()) if p.is_dir() and p.name != "__MACOSX" and not p.name.startswith(".")]
         hits = [d for d in dirs if any(t.name.lower().startswith(d.name.lower()) and t.suffix.lower() == ".toc" for t in d.iterdir())]
         if hits:
             return hits
@@ -957,12 +1301,12 @@ def download_and_unpack(url: str, workdir: Path) -> list[Path]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         raise UserError("Nur https-Downloads werden unterstützt.")
-    payload = http(url, raw=True, headers={"Accept": "*/*"}, timeout=120)
     archive = workdir / "addon.zip"
-    archive.write_bytes(payload)
+    http(url, raw=True, headers={"Accept": "*/*"}, timeout=120, to_file=archive)
     unpack = workdir / "unpacked"
     unpack.mkdir()
     safe_extract(archive, unpack)
+    archive.unlink(missing_ok=True)
     dirs = addon_dirs_in(unpack)
     if not dirs:
         raise UserError("Im Archiv wurde kein Addon-Ordner (mit .toc) gefunden.")
@@ -977,7 +1321,8 @@ def backup_root(inst: dict, record_id: str) -> Path:
     return BACKUP_DIR / slug(inst["id"]) / slug(record_id)
 
 
-def move_to_backup(inst: dict, record_id: str, names: list[str], record: dict | None) -> Path | None:
+def move_to_backup(inst: dict, record_id: str, names: list[str], record: dict | None, title: str = "") -> Path | None:
+    """Moves the folders aside; all or nothing."""
     addons_path = Path(inst["addonsPath"])
     present = [n for n in names if (addons_path / n).exists() or (addons_path / n).is_symlink()]
     if not present:
@@ -988,54 +1333,95 @@ def move_to_backup(inst: dict, record_id: str, names: list[str], record: dict | 
         n += 1
         dest = dest.with_name(dest.name.split("+")[0] + f"+{n}")
     dest.mkdir(parents=True)
-    (dest / "record.json").write_text(json.dumps({"record": record, "folders": present}, ensure_ascii=False))
-    for name in present:
-        shutil.move(str(addons_path / name), str(dest / name))
+    meta = {"id": record_id, "record": record, "folders": present, "title": title or (record or {}).get("name", "")}
+    (dest / "record.json").write_text(json.dumps(meta, ensure_ascii=False))
+    moved = []
+    try:
+        for name in present:
+            shutil.move(str(addons_path / name), str(dest / name))
+            moved.append(name)
+    except OSError as err:
+        for name in reversed(moved):
+            try:
+                shutil.move(str(dest / name), str(addons_path / name))
+            except OSError:
+                pass
+        if len(list(dest.iterdir())) <= 1:
+            shutil.rmtree(dest, ignore_errors=True)
+        raise UserError(f"Sicherung fehlgeschlagen, nichts geändert: {err}")
     return dest
 
 
-def restore_backup(inst: dict, backup: Path) -> None:
+def restore_backup(inst: dict, backup: Path, skip: set[str] | None = None) -> list[str]:
+    """Moves a backup's folders back; refuses to overwrite anything.
+
+    Folders in skip stay where they are (another addon owns them now).
+    Returns the restored folder names. The backup is deleted afterwards.
+    """
     addons_path = Path(inst["addonsPath"])
     meta = json.loads((backup / "record.json").read_text())
-    for name in meta["folders"]:
-        if (backup / name).exists() and not (addons_path / name).exists():
+    names = [n for n in meta["folders"] if (backup / n).exists() and n not in (skip or set())]
+    clash = [n for n in names if (addons_path / n).exists() or (addons_path / n).is_symlink()]
+    if clash:
+        raise UserError("Ordner existiert bereits: " + ", ".join(clash) + ". Erst entfernen, dann wiederherstellen.")
+    addons_path.mkdir(parents=True, exist_ok=True)
+    done = []
+    try:
+        for name in names:
             shutil.move(str(backup / name), str(addons_path / name))
+            done.append(name)
+    except OSError as err:
+        for name in reversed(done):
+            try:
+                shutil.move(str(addons_path / name), str(backup / name))
+            except OSError:
+                pass
+        raise UserError(f"Wiederherstellen fehlgeschlagen: {err}")
     shutil.rmtree(backup, ignore_errors=True)
+    return done
+
+
+def latest_backup(inst: dict, record_id: str) -> Path | None:
+    root = backup_root(inst, record_id)
+    backups = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    return backups[-1] if backups else None
 
 
 def prune_backups(inst: dict, record_id: str, keep: int = 1) -> None:
     root = backup_root(inst, record_id)
     if not root.is_dir():
         return
-    for old in sorted(root.iterdir())[:-keep]:
+    backups = sorted(root.iterdir())
+    for old in backups[:-keep] if keep > 0 else backups:
         shutil.rmtree(old, ignore_errors=True)
+    try:
+        root.rmdir()  # only succeeds when nothing is left
+    except OSError:
+        pass
 
 
-def install_result(inst: dict, state: dict, res: dict, *, source="installed") -> dict:
-    """Downloads res and swaps its folders in. Caller holds the lock."""
+def apply_install(inst: dict, state: dict, res: dict, new_dirs: list[Path], *, source="installed") -> dict:
+    """Swaps unpacked folders in. Caller holds the lock; no network here."""
     addons_path = Path(inst["addonsPath"])
     addons_path.mkdir(parents=True, exist_ok=True)
     entry = inst_state(state, inst)
     records = entry["addons"]
     record_id = res["id"]
     old = records.get(record_id)
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="dl-", dir=CACHE_DIR) as tmp:
-        new_dirs = download_and_unpack(res["downloadUrl"], Path(tmp))
-        new_names = [d.name for d in new_dirs]
-        replaced = sorted(set(new_names) | set(old["folders"] if old else []))
-        backup = move_to_backup(inst, record_id, replaced, old)
-        placed = []
-        try:
-            for d in new_dirs:
-                shutil.move(str(d), str(addons_path / d.name))
-                placed.append(d.name)
-        except OSError as err:
-            for name in placed:
-                shutil.rmtree(addons_path / name, ignore_errors=True)
-            if backup:
-                restore_backup(inst, backup)
-            raise UserError(f"Installation fehlgeschlagen, vorheriger Stand wiederhergestellt: {err}")
+    new_names = [d.name for d in new_dirs]
+    replaced = sorted(set(new_names) | set(old["folders"] if old else []))
+    backup = move_to_backup(inst, record_id, replaced, old)
+    placed = []
+    try:
+        for d in new_dirs:
+            shutil.move(str(d), str(addons_path / d.name))
+            placed.append(d.name)
+    except OSError as err:
+        for name in placed:
+            shutil.rmtree(addons_path / name, ignore_errors=True)
+        if backup:
+            restore_backup(inst, backup)
+        raise UserError(f"Installation fehlgeschlagen, vorheriger Stand wiederhergestellt: {err}")
     # Folders now owned by this record leave other records (shared libraries).
     for rid, rec in list(records.items()):
         if rid == record_id:
@@ -1051,15 +1437,17 @@ def install_result(inst: dict, state: dict, res: dict, *, source="installed") ->
         "provider": res["provider"],
         "externalId": res["externalId"],
         # Keyless CurseForge results carry no project metadata: keep the old one.
-        "name": res["name"] or (old or {}).get("name", ""),
+        "name": res["name"] or (old or {}).get("name", "") or new_names[0],
         "author": res["author"] or (old or {}).get("author", ""),
         "version": res["version"],
         "releaseId": res["releaseId"],
         "url": res["url"] or (old or {}).get("url", ""),
+        "downloadUrl": res["downloadUrl"] if res["provider"] == "url" else "",
         "thumbnail": res.get("thumbnail") or (old or {}).get("thumbnail", ""),
         "folders": new_names,
         "source": source,
         "ignored": bool(old and old.get("ignored")),
+        "prerelease": (old or {}).get("prerelease"),
         "installedAt": (old or {}).get("installedAt") or int(time.time()),
         "updatedAt": int(time.time()),
         "latest": {"version": res["version"], "releaseId": res["releaseId"], "updated": res.get("updated", "")},
@@ -1069,50 +1457,132 @@ def install_result(inst: dict, state: dict, res: dict, *, source="installed") ->
     return record
 
 
+def install_result(inst: dict, state: dict, res: dict, *, source="installed") -> dict:
+    """Download + apply in one go on the given state (no lock; for tests and tools)."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dl-", dir=CACHE_DIR) as tmp:
+        dirs = download_and_unpack(res["downloadUrl"], Path(tmp))
+        return apply_install(inst, state, res, dirs, source=source)
+
+
+def install_unlocked(inst: dict, res: dict, *, source="installed", adjust=None, keep_present=False) -> dict | None:
+    """Downloads without the lock, then locks, reloads the state and applies.
+
+    keep_present: leave the AddOns folder alone and return None when every
+    folder of the release is already there (a dependency the user has).
+    """
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dl-", dir=CACHE_DIR) as tmp:
+        dirs = download_and_unpack(res["downloadUrl"], Path(tmp))
+        with Locked():
+            if keep_present and all((Path(inst["addonsPath"]) / d.name).is_dir() for d in dirs):
+                return None
+            state = load_state()
+            rec = apply_install(inst, state, res, dirs, source=source)
+            if adjust:
+                adjust(rec)
+            save_state(state)
+    return rec
+
+
+def install_deps(inst: dict, res: dict, settings: dict) -> tuple[list[str], list[str]]:
+    """Installs the missing required dependencies of res, theirs too.
+
+    A dependency counts as present when it is managed or all its folders
+    exist; those are never overwritten. Returns (installed names, errors).
+    """
+    done: list[str] = []
+    failed: list[str] = []
+    seen = {str(res["externalId"])} if res.get("provider") == "curseforge" else set()
+    queue = [res]
+    while queue and len(seen) <= MAX_DEPS:
+        cur = queue.pop(0)
+        try:
+            deps = required_deps(cur)
+        except UserError as err:
+            failed.append(f"Abhängigkeiten von {cur.get('name') or cur['externalId']}: {err}")
+            continue
+        records = inst_state(load_state(), inst)["addons"]
+        todo = {i: n for i, n in deps if i not in seen and f"curseforge:{i}" not in records}
+        seen.update(i for i, _ in deps)
+        if not todo:
+            continue
+        try:
+            hits = PROVIDERS["curseforge"]["get"](inst, list(todo), settings)
+        except UserError as err:
+            failed += [f"{n or 'CurseForge ' + i}: {err}" for i, n in todo.items()]
+            continue
+        for i, name in todo.items():
+            hit = hits.get(i)
+            label = (hit.get("name") if isinstance(hit, dict) else "") or name or f"CurseForge {i}"
+            if not isinstance(hit, dict):
+                failed.append(f"{label}: {hit or 'keine Version für ' + inst['flavor']}")
+                continue
+            if not hit["name"]:
+                hit["name"] = name  # keyless results carry no project name
+            try:
+                if install_unlocked(inst, hit, keep_present=True):
+                    done.append(label)
+                queue.append(hit)
+            except UserError as err:
+                failed.append(f"{label}: {err}")
+    return done, failed
+
+
+def deps_note(done: list[str]) -> str:
+    if not done:
+        return ""
+    return f" + {len(done)} Abhängigkeit{'en' if len(done) > 1 else ''} ({', '.join(done)})"
+
+
 # --------------------------------------------------------------------------
 # listing and matching
 
 
-def managed_view(rec: dict, folders: dict) -> dict:
+def has_update(rec: dict) -> bool:
+    latest = rec.get("latest")
+    return bool(latest and latest.get("releaseId") and latest["releaseId"] != rec.get("releaseId"))
+
+
+def provider_label(rec: dict) -> str:
+    if rec.get("source") == "cfapp":
+        return "CurseForge-App"
+    if rec["provider"] == "url":
+        return "Direkt-Link"
+    return PROVIDERS.get(rec["provider"], {}).get("label", rec["provider"])
+
+
+def managed_view(inst: dict, rec: dict, folders: dict) -> dict:
     present = [f for f in rec["folders"] if f in folders]
     main = folders.get(present[0]) if present else None
-    latest = rec.get("latest")
-    has_update = bool(latest and latest.get("releaseId") and latest["releaseId"] != rec.get("releaseId"))
+    backup = latest_backup(inst, rec["id"])
     return {
         "id": rec["id"],
         "managed": True,
         "provider": rec["provider"],
-        "providerLabel": "CurseForge-App" if rec.get("source") == "cfapp" else PROVIDERS.get(rec["provider"], {}).get("label", rec["provider"]),
+        "providerLabel": provider_label(rec),
         "externalId": rec["externalId"],
         "name": rec["name"] or (main["title"] if main else rec["id"]),
         "author": rec.get("author") or (main["author"] if main else ""),
         "version": rec.get("version") or (main["version"] if main else ""),
+        "versionUnknown": rec["provider"] != "url" and not rec.get("releaseId"),
         "notes": main["notes"] if main else "",
         "folders": rec["folders"],
         "missing": [f for f in rec["folders"] if f not in folders],
-        "url": rec.get("url", ""),
+        "url": "" if rec["provider"] == "url" else rec.get("url", ""),
         "ignored": bool(rec.get("ignored")),
+        "prerelease": rec.get("prerelease"),
         "source": rec.get("source", "installed"),
-        "update": latest if has_update and not rec.get("ignored") else None,
-        "hasBackup": backup_root_exists(rec),
+        "update": rec.get("latest") if has_update(rec) and not rec.get("ignored") else None,
+        "hasBackup": backup is not None,
+        "updatedAt": rec.get("updatedAt", 0),
     }
 
 
-_CURRENT_INST: dict = {}
-
-
-def backup_root_exists(rec: dict) -> bool:
-    if not _CURRENT_INST:
-        return False
-    root = backup_root(_CURRENT_INST, rec["id"])
-    return root.is_dir() and any(root.iterdir())
-
-
 def group_unmanaged(folders: dict, names: list[str]) -> list[list[str]]:
-    """Groups e.g. ElvUI + ElvUI_Options; parent first."""
+    """Groups e.g. ElvUI + ElvUI_Options or DBM-Core + DBM-*; parent first."""
     names = sorted(names, key=lambda n: (len(n), n.lower()))
     groups: dict[str, list[str]] = {}
-    parent_of: dict[str, str] = {}
     for n in names:
         parent = None
         for p in groups:
@@ -1124,9 +1594,26 @@ def group_unmanaged(folders: dict, names: list[str]) -> list[list[str]]:
                     break
         if parent:
             groups[parent].append(n)
-            parent_of[n] = parent
         else:
             groups[n] = [n]
+
+    # Modules that only share a family prefix with the addon they require
+    # (DBM-StatusBarTimers -> DBM-Core) join that addon's group.
+    def family(name):
+        return re.split(r"[-_.]", name.lower(), maxsplit=1)[0]
+
+    heads = {h.lower(): h for h in groups}
+    for h in list(groups):
+        if h not in groups or len(family(h)) < 3 or family(h) == h.lower():
+            continue
+        for dep in folders[h]["deps"]:
+            p = heads.get(dep.lower())
+            if not p or p == h or p not in groups or family(p) != family(h):
+                continue
+            if h.lower() in (d.lower() for d in folders[p]["deps"]):
+                continue
+            groups[p].extend(groups.pop(h))
+            break
     return sorted(groups.values(), key=lambda g: folders[g[0]]["title"].lower())
 
 
@@ -1141,38 +1628,119 @@ def unmanaged_view(group: list[str], folders: dict) -> dict:
         "name": main["title"],
         "author": main["author"],
         "version": main["version"],
+        "versionUnknown": False,
         "notes": main["notes"],
         "folders": group,
         "missing": [],
         "url": "",
         "ignored": False,
+        "prerelease": None,
         "source": "manual",
         "update": None,
         "hasBackup": False,
+        "updatedAt": 0,
         "curseId": main["curseId"],
     }
 
 
+def annotate(items: list[dict], folders: dict, game: str) -> None:
+    """Size, load problems and dependency links for every list entry."""
+    gkey = version_key(game)
+    present = {n.lower() for n in folders}
+    owner = {}
+    for item in items:
+        for f in item["folders"]:
+            owner[f.lower()] = item
+    for item in items:
+        infos = [folders[f] for f in item["folders"] if f in folders]
+        main = infos[0] if infos else None
+        item["size"] = sum(i["size"] for i in infos)
+        item["modified"] = int(max((i["mtime"] for i in infos), default=0))
+        item["incompatible"] = bool(main and not main["compatible"])
+        keys = [k for k in (interface_key(v) for v in (main["interfaces"] if main else [])) if k]
+        item["interface"] = main["interface"] if main else ""
+        item["outdated"] = bool(gkey and keys and max(keys) < gkey)
+        own = {f.lower() for f in item["folders"]}
+        deps = {d for i in infos for d in i["deps"] if d.lower() not in own and not d.lower().startswith("blizzard_")}
+        item["missingDeps"] = sorted(d for d in deps if d.lower() not in present)
+        item["deps"] = sorted(deps)
+        item["neededBy"] = []
+    for item in items:
+        for d in item["deps"]:
+            target = owner.get(d.lower())
+            if target is not None and target is not item and item["name"] not in target["neededBy"]:
+                target["neededBy"].append(item["name"])
+    for item in items:
+        item["neededBy"].sort(key=str.lower)
+        del item["deps"]
+
+
+def trash_entries(inst: dict, records: dict, folders: dict) -> list[dict]:
+    """Backups of addons that are no longer installed (removed or replaced)."""
+    base = BACKUP_DIR / slug(inst["id"])
+    if not base.is_dir():
+        return []
+    managed_slugs = {slug(rid) for rid in records}
+    out = []
+    for root in base.iterdir():
+        if not root.is_dir() or root.name in managed_slugs:
+            continue
+        backups = sorted(p for p in root.iterdir() if p.is_dir())
+        if not backups:
+            continue
+        latest = backups[-1]
+        try:
+            meta = json.loads((latest / "record.json").read_text())
+        except (OSError, ValueError):
+            continue
+        rec = meta.get("record") or {}
+        names = meta.get("folders") or []
+        rid = meta.get("id") or rec.get("id") or (f"folder:{names[0]}" if names else "")
+        if not rid or slug(rid) != root.name or rid in records:
+            continue
+        if not rec and names and names[0] in folders:
+            continue  # the hand-copied folder is back
+        try:
+            at = int(latest.stat().st_mtime)
+        except OSError:
+            at = 0
+        out.append({
+            "id": rid,
+            "name": meta.get("title") or rec.get("name") or (names[0] if names else rid),
+            "version": rec.get("version", ""),
+            "providerLabel": provider_label(rec) if rec else "Manuell",
+            "folders": names,
+            "at": at,
+            "size": tree_stats(latest)[1],
+            "conflicts": [n for n in names if n in folders],
+        })
+    out.sort(key=lambda e: e["at"], reverse=True)
+    return out
+
+
 def build_list(inst: dict, state: dict, folders: dict | None = None) -> dict:
-    _CURRENT_INST.clear()
-    _CURRENT_INST.update(inst)
     folders = scan_folders(inst) if folders is None else folders
     records = inst_state(state, inst)["addons"]
     owned = set()
     items = []
     for rec in records.values():
         owned.update(rec["folders"])
-        items.append(managed_view(rec, folders))
+        items.append(managed_view(inst, rec, folders))
     rest = [n for n in folders if n not in owned]
     items += [unmanaged_view(g, folders) for g in group_unmanaged(folders, rest)]
+    game = game_version(inst)
+    annotate(items, folders, game)
     items.sort(key=lambda i: (i["update"] is None, i["name"].lower()))
     return {
         "installation": inst,
+        "gameVersion": game,
         "addons": items,
+        "trash": trash_entries(inst, records, folders),
         "counts": {
             "total": len(items),
             "managed": sum(1 for i in items if i["managed"]),
             "updates": sum(1 for i in items if i["update"]),
+            "problems": sum(1 for i in items if i["missingDeps"] or i["incompatible"] or i["outdated"] or i["missing"]),
             "folders": len(folders),
         },
         "lastCheck": inst_state(state, inst).get("lastCheck", 0),
@@ -1181,10 +1749,10 @@ def build_list(inst: dict, state: dict, folders: dict | None = None) -> dict:
     }
 
 
-def adopt(inst: dict, state: dict, res: dict, folders_present: list[str], release_matched: bool) -> None:
+def adopt(inst: dict, state: dict, res: dict, folders_present: list[str], release_matched: bool) -> bool:
     records = inst_state(state, inst)["addons"]
     if res["id"] in records:
-        return
+        return False
     records[res["id"]] = {
         "id": res["id"],
         "provider": res["provider"],
@@ -1198,10 +1766,12 @@ def adopt(inst: dict, state: dict, res: dict, folders_present: list[str], releas
         "folders": folders_present,
         "source": "adopted",
         "ignored": False,
+        "prerelease": None,
         "installedAt": int(time.time()),
         "updatedAt": int(time.time()),
         "latest": None,
     }
+    return True
 
 
 def cf_app_files() -> list[Path]:
@@ -1293,6 +1863,7 @@ def import_curseforge_app(inst: dict, state: dict, folders: dict | None = None) 
                     "folders": present,
                     "source": "cfapp",
                     "ignored": bool(rec and rec.get("ignored")),
+                    "prerelease": (rec or {}).get("prerelease"),
                     "installedAt": (rec or {}).get("installedAt") or int(time.time()),
                     "updatedAt": int(time.time()),
                     "latest": latest or {"version": version, "releaseId": str(file_id), "updated": f.get("fileDate", "")},
@@ -1312,14 +1883,14 @@ def cf_app_signature() -> str:
     return "|".join(sig)
 
 
-def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
-    folders = scan_folders(inst)
+def match_network(inst: dict, state: dict, settings: dict, folders: dict | None = None) -> dict:
+    """Assigns hand-copied folders to a source. Network; runs on a state copy."""
+    folders = scan_folders(inst) if folders is None else folders
     records = inst_state(state, inst)["addons"]
-    stats = {"hub": 0, "tukui": 0, "curseforge": 0, "cfapp": 0, "errors": []}
-    stats["cfapp"] = import_curseforge_app(inst, state, folders)
-    inst_state(state, inst)["cfAppSig"] = cf_app_signature()
+    stats = {"hub": 0, "tukui": 0, "wowi": 0, "curseforge": 0, "cfapp": 0, "errors": []}
     owned = {f for r in records.values() for f in r["folders"]}
     unmanaged = [n for n in folders if n not in owned]
+    prune_fingerprints(inst, state, folders)
     if not unmanaged:
         return stats
 
@@ -1349,8 +1920,7 @@ def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
                         gvs = rel.get("game_versions") or []
                         other = dict(inst, hubType=gvs[0]["game_type"]) if gvs else None
                         res = hub_result(addon, other, True, release=rel) if other else None
-                    if res:
-                        adopt(inst, state, res, present, True)
+                    if res and adopt(inst, state, res, present, True):
                         owned.update(present)
                         stats["hub"] += 1
         except UserError as err:
@@ -1361,8 +1931,6 @@ def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
     remaining = [n for n in folders if n not in owned]
     heads = [g[0] for g in group_unmanaged(folders, remaining)][:60]
     if heads:
-        from concurrent.futures import ThreadPoolExecutor
-
         def lookup(name):
             try:
                 q = urllib.parse.urlencode({"query": name, "limit": 5})
@@ -1383,8 +1951,7 @@ def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
                                  if f.get("folder_name") in folders and f["folder_name"] not in owned
                                  and f["folder_name"] not in hits]
                         res = hub_result(addon, inst, True, release=rel)
-                        if res:
-                            adopt(inst, state, res, hits, True)
+                        if res and adopt(inst, state, res, hits, True):
                             owned.update(hits)
                             stats["hub"] += 1
                         break
@@ -1394,71 +1961,191 @@ def match_unmanaged(inst: dict, state: dict, settings: dict) -> dict:
     try:
         for a in tukui_all():
             dirs = a.get("directories") or []
-            if dirs and dirs[0] in remaining:
+            if dirs and dirs[0] in remaining and dirs[0] not in owned:
                 res = tukui_result(a)
                 present = [d for d in dirs if d in folders and d not in owned]
                 installed_version = folders[dirs[0]]["version"]
-                adopt(inst, state, res, present, installed_version == res["version"])
-                if installed_version and installed_version != res["version"]:
-                    records[res["id"]]["version"] = installed_version
-                    records[res["id"]]["releaseId"] = installed_version
-                owned.update(present)
-                stats["tukui"] += 1
+                if adopt(inst, state, res, present, installed_version == res["version"]):
+                    if installed_version and installed_version != res["version"]:
+                        records[res["id"]]["version"] = installed_version
+                        records[res["id"]]["releaseId"] = installed_version
+                    owned.update(present)
+                    stats["tukui"] += 1
     except UserError as err:
         stats["errors"].append(f"TukUI: {err}")
 
-    # 3) CurseForge by TOC project id (only with own API key).
-    if (settings.get("curseforgeApiKey") or "").strip():
+    # 3) WowInterface by the TOC's X-WoWI-ID (no key needed).
+    remaining = [n for n in folders if n not in owned and folders[n]["wowiId"].isdigit()]
+    ids = sorted({folders[n]["wowiId"] for n in remaining})
+    for i in range(0, len(ids), 40):
+        try:
+            got = wowi_get(inst, ids[i:i + 40], settings)
+        except UserError as err:
+            stats["errors"].append(f"WowInterface: {err}")
+            break
+        for wid, res in got.items():
+            if not isinstance(res, dict):
+                continue
+            present = [n for n in remaining if folders[n]["wowiId"] == wid and n not in owned]
+            if not present:
+                continue
+            present.sort(key=lambda n: (len(n), n.lower()))
+            installed_version = folders[present[0]]["version"]
+            if adopt(inst, state, res, present, bool(installed_version) and installed_version == res["version"]):
+                records[res["id"]]["version"] = installed_version or records[res["id"]]["version"]
+                owned.update(present)
+                stats["wowi"] += 1
+
+    # 4) CurseForge by TOC project id (only with own API key).
+    if cf_key(settings):
         remaining = [n for n in folders if n not in owned and folders[n]["curseId"].isdigit()]
         ids = sorted({folders[n]["curseId"] for n in remaining})
         if ids:
             try:
                 got = cf_get(inst, ids, settings)
                 for cid, res in got.items():
-                    if not res:
+                    if not isinstance(res, dict):
                         continue
                     present = [n for n in remaining if folders[n]["curseId"] == cid and n not in owned]
                     present += [f for f in res["folders"] if f in folders and f not in owned and f not in present]
-                    if present:
-                        adopt(inst, state, res, present, False)
-                        rec = records[res["id"]]
-                        rec["version"] = folders[present[0]]["version"]
+                    if present and adopt(inst, state, res, present, False):
+                        records[res["id"]]["version"] = folders[present[0]]["version"]
                         owned.update(present)
                         stats["curseforge"] += 1
             except UserError as err:
                 stats["errors"].append(f"CurseForge: {err}")
-    inst_state(state, inst)["lastMatch"] = int(time.time())
     return stats
 
 
-def check_updates(inst: dict, state: dict, settings: dict) -> list[str]:
-    records = inst_state(state, inst)["addons"]
-    errors = []
-    by_provider: dict[str, list[str]] = {}
-    for rec in records.values():
-        by_provider.setdefault(rec["provider"], []).append(rec["externalId"])
-    for provider, ids in by_provider.items():
-        if provider not in PROVIDERS:
+def merge_adopted(inst: dict, fresh: dict, snapshot: dict, before: set[str]) -> int:
+    """Copies records adopted on the snapshot into the freshly loaded state."""
+    snap_records = inst_state(snapshot, inst)["addons"]
+    records = inst_state(fresh, inst)["addons"]
+    owned = {f for r in records.values() for f in r["folders"]}
+    added = 0
+    for rid, rec in snap_records.items():
+        if rid in before or rid in records or any(f in owned for f in rec["folders"]):
             continue
-        try:
-            got = {}
-            chunk = 50
-            for i in range(0, len(ids), chunk):
-                got.update(PROVIDERS[provider]["get"](inst, ids[i:i + chunk], settings))
-        except UserError as err:
-            errors.append(f"{PROVIDERS[provider]['label']}: {err}")
-            continue
-        for rec in records.values():
-            if rec["provider"] != provider:
+        records[rid] = rec
+        owned.update(rec["folders"])
+        added += 1
+    cache = snapshot.get("fingerprints", {}).get(inst["id"])
+    if cache is not None:
+        fresh.setdefault("fingerprints", {})[inst["id"]] = cache
+    return added
+
+
+def compact_latest(res: dict | None) -> dict | None:
+    if not res:
+        return None
+    return {"version": res["version"], "releaseId": res["releaseId"], "updated": res.get("updated", "")}
+
+
+def fetch_latest(inst: dict, records: dict, settings: dict) -> tuple[dict, list[str]]:
+    """Newest release per record id. Network; no state is changed.
+
+    Records that could not be checked are left out of the result, so the
+    caller keeps their previous "latest" instead of losing known updates.
+    """
+    groups: dict[tuple[str, bool], list[str]] = {}
+    for rid, rec in records.items():
+        if rec["provider"] in PROVIDERS:
+            groups.setdefault((rec["provider"], effective_prerelease(rec, settings)), []).append(rid)
+    latest: dict = {}
+    errors: list[str] = []
+    for (provider, pre), rids in groups.items():
+        label = PROVIDERS[provider]["label"]
+        s = with_prerelease(settings, pre)
+        ids = sorted({str(records[r]["externalId"]) for r in rids})
+        got: dict = {}
+        failed_ids: set[str] = set()
+        for i in range(0, len(ids), 40):
+            chunk = ids[i:i + 40]
+            try:
+                got.update(PROVIDERS[provider]["get"](inst, chunk, s))
+            except UserError as err:
+                failed_ids.update(chunk)
+                errors.append(f"{label}: {err}")
+        skipped = []
+        for rid in rids:
+            ext = str(records[rid]["externalId"])
+            if ext in failed_ids:
                 continue
-            latest = got.get(str(rec["externalId"]))
-            rec["latest"] = {
-                "version": latest["version"],
-                "releaseId": latest["releaseId"],
-                "updated": latest.get("updated", ""),
-            } if latest else None
+            val = got.get(ext)
+            if isinstance(val, UserError):
+                skipped.append(val)
+                continue
+            latest[rid] = val
+        if skipped:
+            errors.append(f"{label}: {len(skipped)} Addon(s) nicht geprüft – {skipped[0]}")
+    return latest, errors
+
+
+def apply_latest(inst: dict, state: dict, latest: dict) -> None:
+    records = inst_state(state, inst)["addons"]
+    for rid, res in latest.items():
+        if rid in records:
+            records[rid]["latest"] = compact_latest(res)
     inst_state(state, inst)["lastCheck"] = int(time.time())
+
+
+def check_updates(inst: dict, state: dict, settings: dict) -> list[str]:
+    """fetch_latest + apply_latest on one state (no lock; for tests and tools)."""
+    latest, errors = fetch_latest(inst, inst_state(state, inst)["addons"], settings)
+    apply_latest(inst, state, latest)
     return errors
+
+
+# --------------------------------------------------------------------------
+# changelogs
+
+
+def gh_release_body(owner: str, repo: str, settings: dict, *, release_id="", tag="") -> str:
+    path = f"releases/{int(release_id)}" if release_id else f"releases/tags/{urllib.parse.quote(tag, safe='')}"
+    rel = http(f"{GH_API}/repos/{owner}/{repo}/{path}", headers=gh_headers(settings))
+    return rel.get("body") or "" if isinstance(rel, dict) else ""
+
+
+def changelog_for(inst: dict, rec: dict, settings: dict) -> tuple[str, str]:
+    """(version, text) for the pending update, else for the installed release."""
+    target = rec.get("latest") if has_update(rec) else None
+    version = (target or {}).get("version") or rec.get("version", "")
+    release_id = str((target or {}).get("releaseId") or rec.get("releaseId") or "")
+    provider, ext = rec["provider"], str(rec["externalId"])
+    text = ""
+    if provider == "github":
+        owner, _, repo = ext.partition("/")
+        rel = release_id.split(":")[0]
+        text = gh_release_body(owner, repo, settings, release_id=rel) if rel.isdigit() else ""
+    elif provider == "hub":
+        addons = hub_raw(inst, [ext])
+        addon = addons[0] if addons else {}
+        rels = addon.get("releases") or []
+        rel = next((r for r in rels if str(r.get("id")) == release_id), None) or hub_latest_release(addon, inst["hubType"], True)
+        m = GH_URL_RE.search((addon.get("repository") or "") + "/")
+        if rel and m and rel.get("tag_name"):
+            text = gh_release_body(m.group(1), m.group(2), settings, tag=rel["tag_name"])
+    elif provider == "curseforge":
+        if not release_id.isdigit():
+            res = provider_get_one(inst, "curseforge", ext, with_prerelease(settings, rec.get("prerelease")))
+            release_id, version = res["releaseId"], res["version"]
+        if cf_key(settings):
+            data = http(f"{CF_API}/mods/{int(ext)}/files/{int(release_id)}/changelog", headers=cf_headers(settings))
+            text = data.get("data") or ""
+        else:
+            data = http(f"{CF_WEB_API}/mods/{int(ext)}/files/{int(release_id)}/change-log")
+            text = data.get("changelogBody") or ""
+    elif provider == "tukui":
+        entry = next((a for a in tukui_all() if tukui_key(a) == ext), None)
+        if entry and entry.get("changelog_url", "").startswith("https://"):
+            text = http(entry["changelog_url"], raw=True, headers={"Accept": "text/plain, */*"}).decode("utf-8", "replace")
+    elif provider == "wowi":
+        details = wowi_details([ext])
+        text = (details[0].get("UIChangeLog") if details else "") or ""
+    text = html_to_text(text)
+    if not text:
+        raise UserError("Für diese Version gibt es keinen Changelog.")
+    return version, text
 
 
 # --------------------------------------------------------------------------
@@ -1467,14 +2154,25 @@ def check_updates(inst: dict, state: dict, settings: dict) -> list[str]:
 
 def resolve_url(inst: dict, url: str, settings: dict) -> dict:
     url = url.strip()
+    # A bare CurseForge project id ("About Project" on the addon page) needs
+    # no search permission, unlike resolving a slug link.
+    m = re.fullmatch(r"(?:cf:|curseforge:)?\s*(\d{2,10})", url, re.I)
+    if m:
+        return provider_get_one(inst, "curseforge", m.group(1), settings)
     if not re.match(r"^https?://", url):
         url = "https://" + url
+    m = re.search(r"curseforge\.com/(?:projects|api/v1/mods)/(\d+)", url)
+    if m:
+        return provider_get_one(inst, "curseforge", m.group(1), settings)
     m = GH_URL_RE.search(url + "/")
     if m:
         return gh_result(m.group(1), m.group(2), inst, settings)
     m = re.search(r"curseforge\.com/wow/addons/([A-Za-z0-9_-]+)", url)
     if m:
-        hits = cf_search(inst, "", settings, slug=m.group(1))
+        try:
+            hits = cf_search(inst, "", settings, slug=m.group(1))
+        except UserError as err:
+            raise UserError(f"{err} Stattdessen die Projekt-ID einfügen (Addon-Seite → About Project).")
         if not hits:
             raise UserError(f"CurseForge-Addon '{m.group(1)}' hat keine Version für {inst['flavor']}.")
         return hits[0]
@@ -1484,14 +2182,142 @@ def resolve_url(inst: dict, url: str, settings: dict) -> dict:
     m = re.search(r"wowup\.io/addons/(\d+)", url)
     if m:
         return provider_get_one(inst, "hub", m.group(1), settings)
-    if "wowinterface.com" in url:
-        raise UserError("WowInterface wird noch nicht unterstützt. Direkten ZIP-Link verwenden.")
+    m = re.search(r"wowinterface\.com/downloads/(?:info|download|fileinfo\.php\?id=|getfile\.php\?id=)(\d+)", url, re.I)
+    if m:
+        return provider_get_one(inst, "wowi", m.group(1), settings)
     path = urllib.parse.urlparse(url).path
     if path.lower().endswith(".zip"):
         name = urllib.parse.unquote(Path(path).stem)
         ext_id = hashlib.sha1(url.encode()).hexdigest()[:12]
-        return result("url", ext_id, name, url=url, download_url=url, version="", release_id="")
-    raise UserError("Unbekannter Link. Unterstützt: GitHub, CurseForge, TukUI, WowUp, direkte .zip-Links.")
+        return result("url", ext_id, name, download_url=url, version="", release_id="")
+    raise UserError("Unbekannter Link. Unterstützt: GitHub, CurseForge (Link oder Projekt-ID), TukUI, WowUp, WowInterface, direkte .zip-Links.")
+
+
+# --------------------------------------------------------------------------
+# export, import, WTF backups
+
+
+def export_entries(state: dict, inst: dict) -> list[dict]:
+    entries = []
+    for r in sorted(inst_state(state, inst)["addons"].values(), key=lambda r: (r.get("name") or "").lower()):
+        e = {"provider": r["provider"], "externalId": str(r["externalId"]), "name": r.get("name", "")}
+        if r["provider"] == "url":
+            e["downloadUrl"] = r.get("downloadUrl") or r.get("url", "")
+            if not e["downloadUrl"]:
+                continue
+        if r.get("ignored"):
+            e["ignored"] = True
+        if r.get("prerelease") is not None:
+            e["prerelease"] = bool(r["prerelease"])
+        entries.append(e)
+    return entries
+
+
+def install_entries(inst: dict, entries: list, settings: dict) -> dict:
+    """Installs exported entries that are not managed yet; sequential."""
+    if not isinstance(entries, list):
+        raise UserError("Ungültige Addon-Liste.")
+    if len(entries) > MAX_IMPORT:
+        raise UserError(f"Addon-Liste ist zu lang (max. {MAX_IMPORT}).")
+    records = inst_state(load_state(), inst)["addons"]
+    done, skipped, failed = [], [], []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        provider, ext = str(e.get("provider", "")), str(e.get("externalId", ""))
+        name = str(e.get("name") or f"{provider}:{ext}")
+        if provider != "url" and provider not in PROVIDERS:
+            failed.append(f"{name}: unbekannte Quelle {provider}")
+            continue
+        if f"{provider}:{ext}" in records:
+            skipped.append(name)
+            continue
+        try:
+            if provider == "url":
+                res = resolve_url(inst, str(e.get("downloadUrl") or ""), settings)
+            else:
+                res = provider_get_one(inst, provider, ext, with_prerelease(settings, e.get("prerelease")))
+
+            def adjust(rec, e=e):
+                if e.get("ignored"):
+                    rec["ignored"] = True
+                if e.get("prerelease") is not None:
+                    rec["prerelease"] = bool(e["prerelease"])
+
+            install_unlocked(inst, res, adjust=adjust)
+            done.append(name)
+        except UserError as err:
+            failed.append(f"{name}: {err}")
+            continue
+        deps, dep_errs = install_deps(inst, res, settings)
+        done += deps
+        failed += dep_errs
+        if deps:
+            records = inst_state(load_state(), inst)["addons"]
+    return {"done": done, "skipped": skipped, "failed": failed}
+
+
+def entries_message(info: dict) -> str:
+    parts = [f"{len(info['done'])} installiert"]
+    if info["skipped"]:
+        parts.append(f"{len(info['skipped'])} schon vorhanden")
+    if info["failed"]:
+        parts.append(f"{len(info['failed'])} fehlgeschlagen")
+    return ", ".join(parts) + "."
+
+
+def default_export_dir() -> Path:
+    home = Path.home()
+    for name in ("Documents", "Dokumente"):
+        if (home / name).is_dir():
+            return home / name
+    return home
+
+
+def wtf_dir(inst: dict) -> Path:
+    return WTF_DIR / slug(inst["id"])
+
+
+def wtf_info(inst: dict) -> dict:
+    d = wtf_dir(inst)
+    files = sorted(d.glob("WTF-*.zip")) if d.is_dir() else []
+    return {
+        "count": len(files),
+        "bytes": sum(f.stat().st_size for f in files),
+        "path": str(d),
+        "latest": int(files[-1].stat().st_mtime) if files else 0,
+        "exists": (Path(inst["id"]) / "WTF").is_dir(),
+    }
+
+
+def wtf_backup(inst: dict) -> Path:
+    """Zips the flavor's WTF folder (settings, SavedVariables); keeps WTF_KEEP."""
+    src = Path(inst["id"]) / "WTF"
+    if not src.is_dir():
+        raise UserError("Kein WTF-Ordner vorhanden (WoW einmal starten).")
+    d = wtf_dir(inst)
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = d / f"WTF-{stamp}.zip"
+    n = 0
+    while dest.exists():
+        n += 1
+        dest = d / f"WTF-{stamp}+{n}.zip"
+    tmp = dest.with_suffix(".part")
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for dirpath, _dirs, names in os.walk(src):
+                for name in names:
+                    full = Path(dirpath) / name
+                    if full.is_file() and not full.is_symlink():
+                        z.write(full, str(full.relative_to(src.parent)))
+        os.replace(tmp, dest)
+    except OSError as err:
+        tmp.unlink(missing_ok=True)
+        raise UserError(f"WTF-Sicherung fehlgeschlagen: {err}")
+    for old in sorted(d.glob("WTF-*.zip"))[:-WTF_KEEP]:
+        old.unlink(missing_ok=True)
+    return dest
 
 
 # --------------------------------------------------------------------------
@@ -1502,40 +2328,48 @@ def cmd_installations(args, settings):
     insts = find_installations(settings, use_cache=not args.rescan)
     state = load_state()
     for inst in insts:
-        records = state["installs"].get(inst["id"], {}).get("addons", {})
-        inst["updates"] = sum(
-            1 for r in records.values()
-            if not r.get("ignored") and r.get("latest") and r["latest"].get("releaseId") and r["latest"]["releaseId"] != r.get("releaseId")
-        )
+        entry = state["installs"].get(inst["id"], {})
+        records = entry.get("addons", {})
+        inst["updates"] = sum(1 for r in records.values() if not r.get("ignored") and has_update(r))
+        inst["lastCheck"] = entry.get("lastCheck", 0)
     return {"installations": insts}
 
 
 def cmd_list(args, settings):
     inst = get_installation(settings, args.inst)
+    info: dict = {}
     sig = cf_app_signature()
-    if sig and not args.match and load_state()["installs"].get(inst["id"], {}).get("cfAppSig") != sig:
+    imported = 0
+    if args.match or (sig and load_state()["installs"].get(inst["id"], {}).get("cfAppSig") != sig):
         with Locked():
             state = load_state()
             imported = import_curseforge_app(inst, state)
             inst_state(state, inst)["cfAppSig"] = sig
             save_state(state)
-        if imported and not args.check:
-            out = build_list(inst, state)
-            out["message"] = f"{imported} Addon(s) aus der CurseForge-App übernommen."
-            return out
-    if args.match or args.check:
+    if args.match:
+        snapshot = load_state()
+        before = set(inst_state(snapshot, inst)["addons"])
+        stats = match_network(inst, snapshot, settings)
         with Locked():
-            state = load_state()
-            info = {}
-            if args.match:
-                info["match"] = match_unmanaged(inst, state, settings)
-            if args.check:
-                info["checkErrors"] = check_updates(inst, state, settings)
-            save_state(state)
-            out = build_list(inst, state)
-            out.update(info)
-            return out
-    return build_list(inst, load_state())
+            fresh = load_state()
+            merge_adopted(inst, fresh, snapshot, before)
+            inst_state(fresh, inst)["lastMatch"] = int(time.time())
+            save_state(fresh)
+        stats["cfapp"] = imported
+        info["match"] = stats
+    if args.check:
+        records = inst_state(load_state(), inst)["addons"]
+        latest, errors = fetch_latest(inst, records, settings)
+        with Locked():
+            fresh = load_state()
+            apply_latest(inst, fresh, latest)
+            save_state(fresh)
+        info["checkErrors"] = errors
+    out = build_list(inst, load_state())
+    out.update(info)
+    if imported and not args.match and not args.check:
+        out["message"] = f"{imported} Addon(s) aus der CurseForge-App übernommen."
+    return out
 
 
 def cmd_search(args, settings):
@@ -1544,12 +2378,7 @@ def cmd_search(args, settings):
     if provider not in PROVIDERS or not PROVIDERS[provider]["search"]:
         raise UserError(f"Suche nicht verfügbar für: {provider}")
     if args.featured:
-        if provider == "hub":
-            results = hub_featured(inst, args.featured, settings)
-        elif provider == "curseforge":
-            results = cf_search(inst, "", settings, sort="3" if args.featured == "latest" else "2")
-        else:
-            results = tukui_search(inst, "", settings)
+        results = PROVIDERS[provider]["featured"](inst, args.featured, settings)
     else:
         results = PROVIDERS[provider]["search"](inst, args.query or "", settings)
     records = load_state()["installs"].get(inst["id"], {}).get("addons", {})
@@ -1566,48 +2395,66 @@ def cmd_install(args, settings):
         res = resolve_url(inst, args.url, settings)
     else:
         res = provider_get_one(inst, args.provider, args.id, settings)
-    with Locked():
-        state = load_state()
-        rec = install_result(inst, state, res)
-        save_state(state)
-        out = build_list(inst, state)
-    out["message"] = f"{rec['name']} {rec['version']} installiert.".replace("  ", " ")
+    rec = install_unlocked(inst, res)
+    deps, failed = install_deps(inst, res, settings)
+    out = build_list(inst, load_state())
+    out["message"] = f"{rec['name']} {rec['version']} installiert{deps_note(deps)}.".replace("  ", " ")
+    out["errors"] = failed
     return out
 
 
 def cmd_update(args, settings):
     inst = get_installation(settings, args.inst)
-    with Locked():
-        state = load_state()
-        records = inst_state(state, inst)["addons"]
-        if args.all:
-            errs = check_updates(inst, state, settings)
-            targets = [r for r in records.values() if not r.get("ignored") and r.get("latest")
-                       and r["latest"].get("releaseId") and r["latest"]["releaseId"] != r.get("releaseId")]
-        else:
-            if args.id not in records:
-                raise UserError("Addon wird nicht verwaltet.")
-            targets = [records[args.id]]
-            errs = []
-        done, failed = [], []
-        for rec in list(targets):
+    records = inst_state(load_state(), inst)["addons"]
+    errs: list[str] = []
+    targets: list[tuple[dict, dict]] = []
+    if args.all:
+        latest, errs = fetch_latest(inst, records, settings)
+        with Locked():
+            fresh = load_state()
+            apply_latest(inst, fresh, latest)
+            save_state(fresh)
+        records = inst_state(fresh, inst)["addons"]
+        for rid, rec in records.items():
+            res = latest.get(rid)
+            if not rec.get("ignored") and has_update(rec) and isinstance(res, dict) and res["releaseId"] == rec["latest"]["releaseId"]:
+                targets.append((rec, res))
+        if targets and setting_on(settings, "wtfBackupBeforeUpdate", True):
             try:
-                res = provider_get_one(inst, rec["provider"], rec["externalId"], settings)
-                if rec["provider"] == "url":
-                    raise UserError("Direkt-Link-Addons haben keine Update-Quelle.")
-                install_result(inst, state, res, source=rec.get("source", "installed"))
-                done.append(rec["name"])
+                wtf_backup(inst)
             except UserError as err:
-                failed.append(f"{rec['name']}: {err}")
-            save_state(state)
-        out = build_list(inst, state)
+                errs.append(str(err))
+    else:
+        rec = records.get(args.id)
+        if not rec:
+            raise UserError("Addon wird nicht verwaltet.")
+        if rec["provider"] == "url":
+            raise UserError("Direkt-Link-Addons haben keine Update-Quelle.")
+        res = provider_get_one(inst, rec["provider"], rec["externalId"], with_prerelease(settings, rec.get("prerelease")))
+        targets.append((rec, res))
+    done, failed, added = [], [], []
+    for rec, res in targets:
+        try:
+            install_unlocked(inst, res, source=rec.get("source", "installed"))
+            done.append(rec["name"])
+        except UserError as err:
+            failed.append(f"{rec['name']}: {err}")
+            continue
+        # A new release may require addons the old one did not.
+        deps, dep_errs = install_deps(inst, res, settings)
+        added += deps
+        failed += dep_errs
+    out = build_list(inst, load_state())
     parts = []
     if done:
         parts.append(f"{len(done)} aktualisiert")
+    if added:
+        parts.append(f"{len(added)} Abhängigkeit{'en' if len(added) > 1 else ''} installiert")
     if failed:
         parts.append(f"{len(failed)} fehlgeschlagen")
-    out["message"] = ", ".join(parts) or "Alles aktuell."
+    out["message"] = ", ".join(parts) or ("Update-Prüfung fehlgeschlagen." if errs else "Alles aktuell.")
     out["errors"] = errs + failed
+    out["updated"] = done
     return out
 
 
@@ -1623,19 +2470,20 @@ def cmd_remove(args, settings):
             group = next((g for g in group_unmanaged(folders, unmanaged) if g[0] == args.id[7:]), None)
             if not group:
                 raise UserError("Ordner nicht gefunden.")
-            move_to_backup(inst, args.id, group, None)
             name = folders[group[0]]["title"]
+            prune_backups(inst, args.id, keep=0)
+            move_to_backup(inst, args.id, group, None, title=name)
         else:
             rec = records.get(args.id)
             if not rec:
                 raise UserError("Addon wird nicht verwaltet.")
+            prune_backups(inst, args.id, keep=0)
             move_to_backup(inst, args.id, rec["folders"], rec)
             del records[args.id]
             name = rec["name"]
-        prune_backups(inst, args.id)
         save_state(state)
         out = build_list(inst, state)
-    out["message"] = f"{name} entfernt (Sicherung unter Einstellungen löschbar)."
+    out["message"] = f"{name} entfernt. Wiederherstellen unter „Werkzeuge → Papierkorb“."
     return out
 
 
@@ -1644,28 +2492,72 @@ def cmd_rollback(args, settings):
     with Locked():
         state = load_state()
         records = inst_state(state, inst)["addons"]
-        root = backup_root(inst, args.id)
-        backups = sorted(root.iterdir()) if root.is_dir() else []
-        if not backups:
-            raise UserError("Keine Sicherung für dieses Addon vorhanden.")
-        backup = backups[-1]
-        meta = json.loads((backup / "record.json").read_text())
         current = records.get(args.id)
-        current_folders = sorted(set((current or {}).get("folders", [])) | set(meta["folders"]))
+        if not current:
+            raise UserError("Addon wird nicht verwaltet (entfernte Addons über den Papierkorb wiederherstellen).")
+        backup = latest_backup(inst, args.id)
+        if not backup:
+            raise UserError("Keine Sicherung für dieses Addon vorhanden.")
+        meta = json.loads((backup / "record.json").read_text())
+        # Folders another addon took over meanwhile stay with that addon.
+        foreign = {f for rid, r in records.items() if rid != args.id for f in r["folders"]}
+        move = sorted(set(current["folders"]) | (set(meta["folders"]) - foreign))
         # Current files go to a new backup, so a rollback can be undone.
-        newer = move_to_backup(inst, args.id, current_folders, current)
-        restore_backup(inst, backup)
+        newer = move_to_backup(inst, args.id, move, current)
+        try:
+            restored = restore_backup(inst, backup, skip=foreign)
+        except UserError:
+            if newer:
+                restore_backup(inst, newer)
+            raise
         old = meta.get("record")
         if old:
-            old["latest"] = (current or {}).get("latest")
+            old["latest"] = current.get("latest")
+            old["folders"] = [f for f in old["folders"] if f in restored] or restored
             records[args.id] = old
         else:
             records.pop(args.id, None)
-        if newer:
-            prune_backups(inst, args.id)
+        prune_backups(inst, args.id)
         save_state(state)
         out = build_list(inst, state)
     out["message"] = "Vorherige Version wiederhergestellt."
+    return out
+
+
+def cmd_restore(args, settings):
+    """Brings a removed addon back from the trash."""
+    inst = get_installation(settings, args.inst)
+    with Locked():
+        state = load_state()
+        records = inst_state(state, inst)["addons"]
+        if args.id in records:
+            raise UserError("Addon ist installiert; „Zurückrollen“ verwenden.")
+        backup = latest_backup(inst, args.id)
+        if not backup:
+            raise UserError("Nichts zum Wiederherstellen gefunden.")
+        meta = json.loads((backup / "record.json").read_text())
+        restored = restore_backup(inst, backup)
+        rec = meta.get("record")
+        if rec:
+            rec["folders"] = restored
+            rec["latest"] = None
+            records[args.id] = rec
+        prune_backups(inst, args.id, keep=0)
+        save_state(state)
+        out = build_list(inst, state)
+    out["message"] = f"{meta.get('title') or (rec or {}).get('name') or args.id} wiederhergestellt."
+    return out
+
+
+def cmd_purge(args, settings):
+    inst = get_installation(settings, args.inst)
+    with Locked():
+        state = load_state()
+        if args.id in inst_state(state, inst)["addons"]:
+            raise UserError("Addon ist installiert; Sicherung bleibt für „Zurückrollen“.")
+        prune_backups(inst, args.id, keep=0)
+        out = build_list(inst, state)
+    out["message"] = "Sicherung endgültig gelöscht."
     return out
 
 
@@ -1683,15 +2575,102 @@ def cmd_ignore(args, settings):
     return out
 
 
+def cmd_channel(args, settings):
+    """Per-addon release channel: beta, stable or the global default."""
+    inst = get_installation(settings, args.inst)
+    rec = inst_state(load_state(), inst)["addons"].get(args.id)
+    if not rec:
+        raise UserError("Addon wird nicht verwaltet.")
+    pre = {"beta": True, "stable": False, "default": None}[args.mode]
+    probe = dict(rec, prerelease=pre)
+    latest, errors = fetch_latest(inst, {args.id: probe}, settings) if rec["provider"] in PROVIDERS else ({}, [])
+    with Locked():
+        state = load_state()
+        rec = inst_state(state, inst)["addons"].get(args.id)
+        if not rec:
+            raise UserError("Addon wird nicht verwaltet.")
+        rec["prerelease"] = pre
+        if args.id in latest:
+            rec["latest"] = compact_latest(latest[args.id])
+        save_state(state)
+        out = build_list(inst, state)
+    label = {"beta": "Vorabversionen", "stable": "nur stabile Versionen", "default": "Standard aus den Einstellungen"}[args.mode]
+    out["message"] = f"{rec['name']}: {label}."
+    out["errors"] = errors
+    return out
+
+
+def cmd_changelog(args, settings):
+    inst = get_installation(settings, args.inst)
+    rec = inst_state(load_state(), inst)["addons"].get(args.id)
+    if not rec:
+        raise UserError("Addon wird nicht verwaltet.")
+    if rec["provider"] == "url":
+        raise UserError("Direkt-Link-Addons haben keinen Changelog.")
+    version, text = changelog_for(inst, rec, settings)
+    return {"id": args.id, "version": version, "text": text}
+
+
+def cmd_export(args, settings):
+    inst = get_installation(settings, args.inst)
+    entries = export_entries(load_state(), inst)
+    if not entries:
+        raise UserError("Keine verwalteten Addons zum Exportieren.")
+    path = Path(os.path.expanduser(args.file)) if args.file else default_export_dir() / f"wowaddons-{inst['folder'].strip('_')}-{time.strftime('%Y%m%d')}.json"
+    payload = {"format": "dms-wowaddons/1", "flavor": inst["folder"], "exported": int(time.time()), "addons": entries}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=1, ensure_ascii=False), encoding="utf-8")
+    except OSError as err:
+        raise UserError(f"Export fehlgeschlagen: {err}")
+    return {"path": str(path), "count": len(entries), "message": f"{len(entries)} Addon(s) exportiert nach {path}"}
+
+
+def cmd_import(args, settings):
+    inst = get_installation(settings, args.inst)
+    path = Path(os.path.expanduser(args.file.strip()))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise UserError(f"Datei nicht lesbar: {err}")
+    except ValueError:
+        raise UserError("Datei ist kein gültiges JSON.")
+    if not isinstance(data, dict) or data.get("format") != "dms-wowaddons/1":
+        raise UserError("Keine Addon-Liste dieses Plugins.")
+    info = install_entries(inst, data.get("addons"), settings)
+    out = build_list(inst, load_state())
+    out["message"] = entries_message(info)
+    out["errors"] = info["failed"]
+    return out
+
+
+def cmd_copy(args, settings):
+    src = get_installation(settings, args.inst)
+    dst = get_installation(settings, args.to)
+    if src["id"] == dst["id"]:
+        raise UserError("Quelle und Ziel sind dieselbe Installation.")
+    entries = export_entries(load_state(), src)
+    if not entries:
+        raise UserError("Keine verwalteten Addons zum Übertragen.")
+    info = install_entries(dst, entries, settings)
+    out = build_list(src, load_state())
+    out["message"] = f"{dst['label']}: " + entries_message(info)
+    out["errors"] = info["failed"]
+    return out
+
+
+def cmd_wtf(args, settings):
+    inst = get_installation(settings, args.inst)
+    out = {}
+    if args.backup:
+        path = wtf_backup(inst)
+        out["message"] = f"WTF gesichert: {path.name}"
+    out["wtf"] = wtf_info(inst)
+    return out
+
+
 def dir_size(path: Path) -> int:
-    total = 0
-    for dirpath, _d, names in os.walk(path):
-        for n in names:
-            try:
-                total += os.lstat(os.path.join(dirpath, n)).st_size
-            except OSError:
-                pass
-    return total
+    return tree_stats(path)[1]
 
 
 def cmd_backups(args, settings):
@@ -1699,7 +2678,7 @@ def cmd_backups(args, settings):
         with Locked():
             shutil.rmtree(BACKUP_DIR, ignore_errors=True)
     size = dir_size(BACKUP_DIR) if BACKUP_DIR.is_dir() else 0
-    count = sum(1 for _ in BACKUP_DIR.glob("*/*/*")) if BACKUP_DIR.is_dir() else 0
+    count = sum(1 for p in BACKUP_DIR.glob("*/*/*") if p.is_dir()) if BACKUP_DIR.is_dir() else 0
     return {"bytes": size, "count": count, "path": str(BACKUP_DIR)}
 
 
@@ -1711,7 +2690,7 @@ def cmd_doctor(args, settings):
         "dataDir": str(DATA_DIR),
         "cacheDir": str(CACHE_DIR),
         "installations": len(insts),
-        "curseforgeKey": bool((settings.get("curseforgeApiKey") or "").strip()),
+        "curseforgeKey": bool(cf_key(settings)),
         "githubToken": bool((settings.get("githubToken") or "").strip()),
         "customPaths": custom_paths(settings),
     }
@@ -1741,7 +2720,7 @@ def build_parser():
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--id")
     g.add_argument("--all", action="store_true")
-    for name in ("remove", "rollback"):
+    for name in ("remove", "rollback", "restore", "purge", "changelog"):
         s = sub.add_parser(name)
         s.add_argument("--inst", required=True)
         s.add_argument("--id", required=True)
@@ -1750,6 +2729,22 @@ def build_parser():
     s.add_argument("--id", required=True)
     s.add_argument("--off", dest="on", action="store_false")
     s.set_defaults(on=True)
+    s = sub.add_parser("channel")
+    s.add_argument("--inst", required=True)
+    s.add_argument("--id", required=True)
+    s.add_argument("--mode", required=True, choices=["beta", "stable", "default"])
+    s = sub.add_parser("export")
+    s.add_argument("--inst", required=True)
+    s.add_argument("--file", default="")
+    s = sub.add_parser("import")
+    s.add_argument("--inst", required=True)
+    s.add_argument("--file", required=True)
+    s = sub.add_parser("copy")
+    s.add_argument("--inst", required=True)
+    s.add_argument("--to", required=True)
+    s = sub.add_parser("wtf")
+    s.add_argument("--inst", required=True)
+    s.add_argument("--backup", action="store_true")
     s = sub.add_parser("backups")
     s.add_argument("--clear", action="store_true")
     sub.add_parser("doctor")
@@ -1758,7 +2753,9 @@ def build_parser():
 
 COMMANDS = {
     "installations": cmd_installations, "list": cmd_list, "search": cmd_search, "install": cmd_install,
-    "update": cmd_update, "remove": cmd_remove, "rollback": cmd_rollback, "ignore": cmd_ignore,
+    "update": cmd_update, "remove": cmd_remove, "rollback": cmd_rollback, "restore": cmd_restore,
+    "purge": cmd_purge, "ignore": cmd_ignore, "channel": cmd_channel, "changelog": cmd_changelog,
+    "export": cmd_export, "import": cmd_import, "copy": cmd_copy, "wtf": cmd_wtf,
     "backups": cmd_backups, "doctor": cmd_doctor,
 }
 

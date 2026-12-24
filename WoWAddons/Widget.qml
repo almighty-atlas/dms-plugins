@@ -25,12 +25,14 @@ PluginComponent {
     }
 
     Timer {
-        // First check shortly after login, then every checkHours.
+        // First look shortly after login, then every 15 minutes; checkAll
+        // skips installations checked within the chosen interval, so a shell
+        // restart does not trigger a new round of requests.
         id: checkTimer
 
         property bool firstDone: false
 
-        interval: firstDone ? root.checkHours * 3600 * 1000 : 90 * 1000
+        interval: firstDone ? 15 * 60 * 1000 : 90 * 1000
         running: root.checkHours > 0 && addonBackend.scriptPath !== ""
         repeat: true
         onTriggered: {
@@ -38,7 +40,7 @@ PluginComponent {
             if (!addonBackend.installationsLoaded)
                 addonBackend.loadInstallations(false);
             else
-                addonBackend.checkAll();
+                addonBackend.checkAll(root.checkHours * 3600 - 120);
         }
     }
 

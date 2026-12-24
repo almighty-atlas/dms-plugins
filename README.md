@@ -19,7 +19,7 @@
 | Plugin | ID | Description |
 |--------|----|-------------|
 | [GW2 Boss Timer](./GW2BossTimer) | `gw2BossTimer` | Shows upcoming Guild Wars 2 world boss spawns with countdown timers in the DankBar |
-| [WoW Addons](./WoWAddons) | `wowAddons` | World of Warcraft addon manager: search, install, update and roll back addons; requires `python3` |
+| [WoW Addons](./WoWAddons) | `wowAddons` | World of Warcraft addon manager: search, install, update and roll back addons, changelogs, trash, WTF backups; requires `python3` |
 
 ## Installation
 
