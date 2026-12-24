@@ -1,0 +1,23 @@
+{
+  "id": "youtubeSearch",
+  "name": "YouTube Search",
+  "description": "Local YouTube companion with search, saved videos, history and mpv queues",
+  "version": "0.2.0",
+  "author": "almighty-atlas",
+  "type": "widget",
+  "capabilities": [
+    "dankbar-widget"
+  ],
+  "component": "./Widget.qml",
+  "icon": "smart_display",
+  "dependencies": [
+    "yt-dlp"
+  ],
+  "permissions": [
+    "network",
+    "process",
+    "settings_read",
+    "settings_write"
+  ],
+  "settings": "./Settings.qml"
+}

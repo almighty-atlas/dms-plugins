@@ -1,0 +1,7 @@
+{
+  "tags":{"models":[{"name":"alpha:latest","model":"alpha:latest","size":1000,"details":{"quantization_level":"Q4_K_M","parameter_size":"8B"}},{"model":"beta:latest","size":2000},{"model":"gamma","size":0}]},
+  "empty":{"models":[]},
+  "one":{"models":[{"model":"alpha:latest","size":1000,"size_vram":600,"expires_at":"2000-01-01T00:00:00Z","details":{"quantization_level":"Q4_K_M","parameter_size":"8B"}}]},
+  "multiple":{"models":[{"model":"alpha:latest","size":1000,"size_vram":600},{"model":"beta:latest","size":2000,"size_vram":2000}]},
+  "invalid":{"models":[{"model":"alpha:latest","size":null,"size_vram":-1},{"model":"beta:latest","size":"123","size_vram":false},{"model":"gamma","size":0,"size_vram":0},{"model":"contradiction","size":100,"size_vram":200}]}
+}

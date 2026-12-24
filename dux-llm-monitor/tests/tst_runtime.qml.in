@@ -1,0 +1,170 @@
+import QtQuick
+import QtTest
+import qs.Common
+import "@LIB@" as Local
+import "@LIB@/Data.js" as Data
+import "@PLUGIN@/Views/Ui.js" as Ui
+import "@PLUGIN@/Views" as Presentation
+import "@PLUGIN@" as Plugin
+
+TestCase {
+    id: suite
+    name: "DuxLlmRuntime"
+    when: windowShown
+    visible: true
+    width: 560; height: 700
+    property string base: "@MOCK_URL@"
+    Local.HttpClient { id:http }
+    Local.MonitorEngine { id:engine; config: ({servers:[]}) }
+    Component { id:engineFactory; Local.MonitorEngine { config: ({servers:[]}) } }
+    QtObject { id:popupHost; property bool shouldBeVisible: false }
+    QtObject { id:refreshSpy; property int calls:0; function refresh() { calls++; } }
+    Component { id:detailFactory; Presentation.DetailView { width:280; height:400 } }
+    Component { id:cardFactory; Presentation.ModelCard {} }
+    Component { id:buttonFactory; Presentation.ActionButton {} }
+    Component { id:settingsFactory; Plugin.DuxLlmSettings { width:320 } }
+    Component { id:widgetFactory; Plugin.DuxLlmWidget {} }
+    Component { id:daemonFactory; Plugin.DuxLlmDaemon {} }
+    QtObject {
+        id: fakeService
+        property var globalVars: ({})
+        property var settings: ({})
+        signal pluginDataChanged(string id)
+        function getGlobalVar(id, key, def) { return globalVars[id] && globalVars[id][key] !== undefined ? globalVars[id][key] : def; }
+        function setGlobalVar(id, key, value) { const g = Object.assign({}, globalVars); g[id] = Object.assign({}, g[id] || {}); g[id][key] = value; globalVars = g; }
+        function loadPluginData(id, key, def) { return settings[key] === undefined ? def : settings[key]; }
+        function savePluginData(id, key, value) { const s = Object.assign({}, settings); s[key] = JSON.parse(JSON.stringify(value)); settings = s; pluginDataChanged(id); }
+    }
+    function cfg(mode, type) { return {servers:[{id:"fixture",name:"Fixture",type:type||"ollama",url:base+"/"+mode,enabled:true}], interval:5,timeout:1}; }
+    function cleanup() { http.cancelAll(); engine.config = {servers:[]}; Theme.lightMode = false; }
+    function records() {
+        let result = null;
+        http.request("GET",base+"/__log",null,(e,data)=>result=data,false,1000);
+        tryVerify(()=>result !== null);
+        return result;
+    }
+    function test_ui_connectivity_states_and_small_screen() {
+        const widget=widgetFactory.createObject(suite,{pluginId:"duxLlmMonitor",pluginService:fakeService,parentScreen:{width:280,height:260}});
+        const view=detailFactory.createObject(suite);
+        verify(widget !== null); verify(view !== null);
+        const cases=[
+            {values:[true,true],state:"online",text:"Alle Server erreichbar"},
+            {values:[true,false],state:"partial",text:"Teilweise nicht erreichbar (1/2)"},
+            {values:[false,false],state:"offline",text:"Alle Server nicht erreichbar"},
+            {values:[true,null],state:"pending",text:"Server werden geprüft"},
+            {values:[],state:"empty",text:"Keine Server aktiviert"}
+        ];
+        for (let c of cases) {
+            const snapshot={servers:c.values.map((r,i)=>({id:"s"+i,name:"Server",type:"ollama",url:"http://localhost",reachable:r,models:[]})),loaded:0,active:0};
+            fakeService.setGlobalVar("duxLlmMonitor","snapshot",snapshot);view.snapshot=snapshot;
+            compare(widget.connectionStatus.state,c.state);compare(view.connectionStatus.state,c.state);
+            compare(findChild(view,"connectionSummary").text,c.text);
+            compare(widget.statusColor,view.statusColor);
+        }
+        verify(widget.popoutHeight < 260-48); verify(widget.popoutHeight > 0);verify(widget.popoutWidth <= 280-32);
+        compare(Ui.popupHeight(100,48),4);compare(Ui.popupHeight(40,48),0);compare(Ui.popupHeight(1200,48),640);
+        widget.destroy();view.destroy();
+    }
+    function test_ui_compact_cards_opaque_theme_and_scroll() {
+        const model=Data.model({id:"fixture",type:"ollama",name:"Fixture"},"small:latest");
+        model.state="unloaded";model.canLoad=true;model.memoryBytes=1000;
+        const card=cardFactory.createObject(suite,{model:model,width:256});verify(card !== null);
+        verify(card.detailText.indexOf("Aktivität unbekannt")<0);
+        verify(card.height<=88); // Short unloaded models need only title/action + metadata.
+        const action=findChild(card,"modelAction");verify(action.visible);verify(action.enabled);
+        card.busy=true;verify(!action.enabled);compare(action.text,"Läuft …");card.busy=false;
+        const normalHeight=card.height;card.compact=true;verify(card.height<normalHeight);
+        const view=detailFactory.createObject(suite);
+        const button=buttonFactory.createObject(suite);
+        const darkRed=view.color.r;
+        compare(view.color.a,1);compare(card.color.a,1);compare(button.color.a,1);
+        Theme.lightMode=true;verify(view.color.r!==darkRed);compare(view.color.a,1);compare(card.color.a,1);
+        const models=[];for(let i=0;i<24;i++)models.push(Object.assign({},model,{displayName:"Model "+i}));
+        view.snapshot={servers:[{id:"fixture",name:"Fixture",type:"ollama",url:"http://localhost",reachable:true,busy:false,polling:false,models:models}],loaded:0,active:0};
+        const scroll=findChild(view,"detailScroll");verify(scroll !== null);
+        tryVerify(()=>scroll.contentHeight>scroll.height);
+        verify(scroll.clip);compare(scroll.contentWidth,scroll.width);
+        scroll.contentY=scroll.contentHeight-scroll.height;verify(scroll.contentY>0);
+        card.destroy();view.destroy();button.destroy();
+    }
+    function test_timer_interval_and_destroyed_reload() {
+        const first=engineFactory.createObject(suite,{config:cfg("ollama-timer")});
+        verify(first !== null);
+        tryVerify(()=>first.snapshot.servers.length===1 && first.snapshot.servers[0].reachable===true);
+        compare(first.pollInterval,5000);
+        first.destroy();wait(30);
+        const second=engineFactory.createObject(suite,{config:cfg("ollama-timer")});
+        tryVerify(()=>second.snapshot.servers.length===1 && second.snapshot.servers[0].reachable===true);
+        const count=()=>records().filter(r=>r.path==="/ollama-timer/api/ps").length;
+        const baseline=count();
+        wait(5200);compare(count(),baseline+1);
+        second.destroy();wait(30);
+        const stopped=count();wait(5200);compare(count(),stopped);
+    }
+    function test_popup_reopening_refreshes_every_time() {
+        popupHost.shouldBeVisible = false;
+        const view=detailFactory.createObject(suite,{parentPopout:popupHost,service:refreshSpy});
+        verify(view !== null);
+        const initial=refreshSpy.calls;
+        popupHost.shouldBeVisible=true;compare(refreshSpy.calls,initial+1);
+        popupHost.shouldBeVisible=false;popupHost.shouldBeVisible=true;compare(refreshSpy.calls,initial+2);
+        view.destroy();popupHost.shouldBeVisible=false;
+    }
+    function test_http_json_status_timeout_cancel() {
+        let response = null;
+        http.request("GET",base+"/ollama-one/api/ps",null,(e,data)=>response={error:e,data:data},false,1000);
+        tryVerify(()=>response !== null); compare(response.error,null); compare(response.data.models.length,1); compare(http.requests.length,0);
+        response = null;
+        http.request("GET",base+"/bad/api/ps",null,(e,data)=>response={error:e},false,1000);
+        tryVerify(()=>response !== null); compare(response.error.message,"Ungültige JSON-Antwort");
+        response = null;
+        http.request("GET",base+"/error/api/ps",null,(e,data)=>response={error:e},false,1000);
+        tryVerify(()=>response !== null); compare(response.error.status,500);
+        response = null;
+        http.request("GET",base+"/slow/api/ps",null,(e,data)=>response={error:e},false,20);
+        tryVerify(()=>response !== null); compare(response.error.message,"Zeitüberschreitung"); compare(http.requests.length,0);
+        response = null;
+        http.request("GET",base+"/slow/api/ps",null,()=>response=true,false,1000); http.cancelAll(); wait(500); compare(response,null); compare(http.requests.length,0);
+    }
+    function test_engine_parallel_reconfigure_reload() {
+        let c = cfg("ollama-multiple"); c.servers.push({id:"second",name:"Second",type:"llamacpp",url:base+"/router",enabled:true});
+        c.servers.push({id:"failed",name:"Failed",type:"ollama",url:base+"/error",enabled:true});
+        engine.config = c;
+        engine.refresh(); engine.refresh();
+        tryVerify(()=>engine.snapshot.servers.length===3 && engine.snapshot.servers.every(s=>!s.polling));
+        compare(engine.snapshot.loaded,4); compare(engine.snapshot.active,2); compare(engine.snapshot.servers[2].reachable,false);
+        engine.config = cfg("slow"); engine.config = cfg("ollama-empty");
+        tryVerify(()=>engine.snapshot.servers.length===1 && engine.snapshot.servers[0].reachable===true);
+        wait(500); compare(engine.snapshot.loaded,0);
+        const temporary = engineFactory.createObject(suite,{config:cfg("slow")}); verify(temporary !== null); temporary.destroy(); wait(500);
+        compare(engine.snapshot.loaded,0);
+    }
+    function test_real_xhr_confirmed_mock_actions() {
+        engine.config=cfg("ollama-qml-actions");
+        tryVerify(()=>engine.snapshot.servers.length===1 && engine.snapshot.servers[0].reachable===true);
+        let model=engine.snapshot.servers[0].models[0];
+        verify(!engine.confirm("unconfirmed"));
+        const token=engine.prepare(model.key,"unload"); verify(!!token); verify(engine.confirm(token)); verify(!engine.confirm(token));
+        tryVerify(()=>!engine.snapshot.servers[0].busy&&!engine.snapshot.servers[0].polling&&engine.snapshot.loaded===0);
+        const next=engine.prepare(engine.snapshot.servers[0].models[0].key,"load");verify(!!next);verify(engine.confirm(next));
+        tryVerify(()=>!engine.snapshot.servers[0].busy&&!engine.snapshot.servers[0].polling&&engine.snapshot.loaded===1);
+    }
+    function test_ui_contract_daemon_widget_settings_reload() {
+        // The host is a minimal DMS contract double; HTTP and production QML are real Qt 6.
+        fakeService.settings={config:cfg("ollama-one")};
+        const daemon=daemonFactory.createObject(suite,{pluginService:fakeService});verify(daemon !== null);
+        const widget=widgetFactory.createObject(suite,{pluginId:"duxLlmMonitor",pluginService:fakeService});verify(widget !== null);
+        tryVerify(()=>widget.snapshot.loaded===1);
+        const detail=detailFactory.createObject(suite,{snapshot:widget.snapshot,service:widget.service});verify(detail !== null);
+        verify(detail.children.length>0);
+        const settings=settingsFactory.createObject(suite,{pluginService:fakeService});verify(settings !== null);
+        let c=cfg("ollama-empty");c.showCount=false;
+        verify(settings.save(c));
+        tryVerify(()=>widget.snapshot.loaded===0 && widget.snapshot.servers[0].reachable===true);
+        settings.destroy();wait(20);
+        const reloaded=settingsFactory.createObject(suite,{pluginService:fakeService});verify(reloaded !== null);
+        compare(reloaded.draft.showCount,false);compare(reloaded.draft.servers[0].url,base+"/ollama-empty");
+        detail.destroy();reloaded.destroy();widget.destroy();daemon.destroy();wait(50);
+        compare(fakeService.getGlobalVar("duxLlmMonitor","service",null),null);
+    }
+}

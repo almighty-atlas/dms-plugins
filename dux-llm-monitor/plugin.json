@@ -1,0 +1,15 @@
+{
+  "$schema": "https://duxlabs.dev/schemas/plugin.json",
+  "id": "duxLlmMonitor",
+  "name": "Dux LLM Monitor",
+  "description": "Local multi-server Ollama and llama.cpp monitor",
+  "version": "0.1.0",
+  "author": "Dux LLM Monitor contributors",
+  "type": "composite",
+  "capabilities": ["daemon", "dankbar-widget"],
+  "components": {"daemon": "./DuxLlmDaemon.qml", "widget": "./DuxLlmWidget.qml"},
+  "settings": "./DuxLlmSettings.qml",
+  "icon": "neurology",
+  "requires_dms": ">=1.6.0",
+  "permissions": ["settings_read", "settings_write", "network"]
+}

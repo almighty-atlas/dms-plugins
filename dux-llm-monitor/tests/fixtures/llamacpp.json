@@ -1,0 +1,6 @@
+{
+  "router":{"data":[{"id":"alpha","status":{"value":"loaded"}},{"id":"beta","status":{"value":"loaded"}},{"id":"sleep","status":{"value":"sleeping"}},{"id":"cold","status":{"value":"unloaded"}},{"id":"starting","status":{"value":"loading"}},{"id":"download","status":{"value":"downloading"}},{"id":"broken","status":{"value":"unloaded","failed":true}},{"id":"partial","status":{"value":"incomplete"}}]},
+  "props":{"model_path":"/models/alpha.gguf","total_slots":2,"is_sleeping":false,"build_info":"test-build"},
+  "activeSlots":[{"id":0,"is_processing":true},{"id":1,"is_processing":false}],
+  "idleSlots":[{"id":0,"is_processing":false},{"id":1,"is_processing":false}]
+}

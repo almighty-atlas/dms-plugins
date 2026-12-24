@@ -1,7 +1,7 @@
 # DMS Plugins
 
 > **In a nutshell**
-> A small collection of plugins for [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) that you can install straight from the DMS settings. Add this repo as a registry once, then browse, install and update the plugins like any other. Currently ships a Guild Wars 2 world boss timer and a World of Warcraft addon manager for the DankBar.
+> A small collection of plugins for [DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell) that you can install straight from the DMS settings. Add this repo as a registry once, then browse, install and update the plugins like any other. Includes a Guild Wars 2 world boss timer, a World of Warcraft addon manager and a YouTube companion with local lists and audio queues for the DankBar.
 
 > [!NOTE]
 > **About this code:** large parts of the plugins in this repository were written with AI assistance. As with any third-party code, feel free to have a look at it before you run it.
@@ -20,6 +20,9 @@
 |--------|----|-------------|
 | [GW2 Boss Timer](./GW2BossTimer) | `gw2BossTimer` | Shows upcoming Guild Wars 2 world boss spawns with countdown timers in the DankBar |
 | [WoW Addons](./WoWAddons) | `wowAddons` | World of Warcraft addon manager: search, install, update and roll back addons, changelogs, trash, WTF backups; requires `python3` |
+| [YouTube Search](./YouTube) | `youtubeSearch` | Search, local bookmarks/history, and persistent mpv video/audio queues; requires `yt-dlp` |
+| [ChatGPT Web](./ChatGPT) | `chatgptWeb` | Launch ChatGPT from DankBar via Zen, with an optional DMS-colored dedicated browser profile |
+| [Dux LLM Monitor](./dux-llm-monitor) | `duxLlmMonitor` | Monitor for local Ollama and llama.cpp servers; not in the registry yet, install with its script |
 
 ## Installation
 
@@ -54,7 +57,9 @@ dms restart
 .
 ├── plugins/                 # registry entries (one JSON file per plugin)
 │   ├── gw2-boss-timer.json
-│   └── wow-addons.json
+│   ├── wow-addons.json
+│   ├── youtube-search.json
+│   └── chatgpt-web.json
 ├── GW2BossTimer/            # plugin sources
 │   ├── plugin.json
 │   ├── Widget.qml
@@ -66,6 +71,21 @@ dms restart
 │   ├── Settings.qml
 │   ├── components/
 │   ├── backend/wowaddons.py
+│   ├── tests/
+│   └── README.md
+├── dux-llm-monitor/         # Ollama / llama.cpp monitor
+├── ChatGPT/                 # ChatGPT site launcher, optional themed Zen profile
+│   ├── plugin.json
+│   ├── Widget.qml
+│   ├── Settings.qml
+│   ├── scripts/
+│   └── AGENT_PROMPT.md
+├── YouTube/                 # local YouTube companion
+│   ├── plugin.json
+│   ├── Widget.qml
+│   ├── Settings.qml
+│   ├── components/
+│   ├── js/
 │   ├── tests/
 │   └── README.md
 └── README.md

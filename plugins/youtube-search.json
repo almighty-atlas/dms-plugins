@@ -1,0 +1,13 @@
+{
+  "id": "youtubeSearch",
+  "name": "YouTube Search",
+  "capabilities": ["dankbar-widget"],
+  "category": "utilities",
+  "repo": "https://github.com/almighty-atlas/dms-plugins",
+  "path": "YouTube",
+  "author": "almighty-atlas",
+  "description": "Local YouTube search, saved videos, history and mpv video/audio queues",
+  "dependencies": ["yt-dlp"],
+  "compositors": ["any"],
+  "distro": ["any"]
+}
