@@ -20,6 +20,7 @@
 |--------|----|-------------|
 | [GW2 Boss Timer](./GW2BossTimer) | `gw2BossTimer` | Shows upcoming Guild Wars 2 world boss spawns with countdown timers in the DankBar |
 | [WoW Addons](./WoWAddons) | `wowAddons` | World of Warcraft addon manager: search, install, update and roll back addons, changelogs, trash, WTF backups; requires `python3` |
+| [Free Games](./FreeGames) | `freeGames` | Free GOG, Epic and Steam offers, matched against your Heroic library; requires `python3` |
 | [YouTube Search](./YouTube) | `youtubeSearch` | Search, local bookmarks/history, and persistent mpv video/audio queues; requires `yt-dlp` |
 | [ChatGPT Web](./ChatGPT) | `chatgptWeb` | Launch ChatGPT from DankBar via Zen, with an optional DMS-colored dedicated browser profile |
 | [Dux LLM Monitor](./dux-llm-monitor) | `duxLlmMonitor` | Monitor for local Ollama and llama.cpp servers; not in the registry yet, install with its script |
@@ -56,6 +57,7 @@ dms restart
 ```
 .
 ├── plugins/                 # registry entries (one JSON file per plugin)
+│   ├── free-games.json
 │   ├── gw2-boss-timer.json
 │   ├── wow-addons.json
 │   ├── youtube-search.json
