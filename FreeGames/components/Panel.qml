@@ -74,14 +74,6 @@ PopoutComponent {
                     onClicked: panel.backend.onlyOpen = !panel.backend.onlyOpen
                 }
 
-                DButton {
-                    // Required by GamerPower's API terms.
-                    text: "Daten: GamerPower"
-                    iconName: "open_in_new"
-                    variant: "tonal"
-                    onClicked: Qt.openUrlExternally("https://www.gamerpower.com")
-                }
-
                 DActionButton {
                     iconName: panel.backend.busy ? "hourglass_empty" : "refresh"
                     tooltipText: "Feeds neu laden"
@@ -185,15 +177,32 @@ PopoutComponent {
             }
         }
 
-        StyledText {
+        Column {
             id: footer
 
             anchors.bottom: parent.bottom
             width: parent.width
-            text: panel.libraryInfo()
-            wrapMode: Text.WordWrap
-            color: Theme.surfaceVariantText
-            font.pixelSize: Theme.fontSizeSmall
+
+            StyledText {
+                width: parent.width
+                text: panel.libraryInfo()
+                wrapMode: Text.WordWrap
+                color: Theme.surfaceVariantText
+                font.pixelSize: Theme.fontSizeSmall
+            }
+
+            StyledText {
+                // A link back is required by GamerPower's API terms.
+                text: "Daten: LootScraper und GamerPower.com ↗"
+                color: Theme.primary
+                font.pixelSize: Theme.fontSizeSmall
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: Qt.openUrlExternally("https://www.gamerpower.com")
+                }
+            }
         }
     }
 }
