@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Free game offers (LootScraper feeds) matched against Heroic's library cache.
+"""Free game offers (LootScraper feeds, GamerPower API) matched against Heroic's library cache.
 
 Prints one JSON object per call. Reads only the two library files, never
 Heroic's token stores.
@@ -17,7 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FEED_URL = "https://feed.eikowagenknecht.com/lootscraper_{}_game.xml"
-PLATFORMS = ("gog", "epic", "steam")
+GAMERPOWER_URL = "https://www.gamerpower.com/api/giveaways?type=game"
+GAMERPOWER_STORES = {"GOG": "gog", "Epic Games Store": "epic", "Steam": "steam"}
+SOURCES = ("gog", "epic", "steam", "gamerpower")  # first one wins on duplicates
 LIBRARIES = {"gog": ("gog_library.json", "games"), "epic": ("legendary_library.json", "library")}
 ATOM = "{http://www.w3.org/2005/Atom}"
 MAX_FEED_BYTES = 5 * 1024 * 1024
@@ -62,8 +64,9 @@ def normalize(title):
     return "".join(c for c in text if c.isalnum())
 
 
-def fetch(platform):
-    request = urllib.request.Request(FEED_URL.format(platform), headers={"User-Agent": "dms-free-games"})
+def fetch(source):
+    url = GAMERPOWER_URL if source == "gamerpower" else FEED_URL.format(source)
+    request = urllib.request.Request(url, headers={"User-Agent": "dms-free-games"})
     with urllib.request.urlopen(request, timeout=20) as response:
         data = response.read(MAX_FEED_BYTES + 1)
     if len(data) > MAX_FEED_BYTES:
@@ -89,34 +92,66 @@ def parse_feed(data, platform):
         until = re.search(r"Offer valid to:\s*(\d{4}-\d\d-\d\d \d\d:\d\d)", text)
         valid_to = 0
         if until:  # LootScraper writes UTC
-            when = datetime.strptime(until.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
-            valid_to = int(when.timestamp())
+            valid_to = timestamp(until.group(1), "%Y-%m-%d %H:%M")
         link = item.find(ATOM + "link")
         url = link.get("href", "") if link is not None else ""
-        offers.append({"key": f"{platform}:{normalize(title)}", "platform": platform, "title": title,
-                       "url": url if url.startswith("https://") else "", "validTo": valid_to})
+        offers.append(offer(platform, title, url, valid_to))
     return offers
 
 
-def load_offers(platform, max_age=0):
+def offer(platform, title, url, valid_to):
+    return {"key": f"{platform}:{normalize(title)}", "platform": platform, "title": title,
+            "url": url if url.startswith("https://") else "", "validTo": valid_to}
+
+
+def timestamp(text, pattern):
+    return int(datetime.strptime(text, pattern).replace(tzinfo=timezone.utc).timestamp())
+
+
+def parse_gamerpower(data):
+    """PC games of the three stores; other stores and mobile-only are skipped."""
+    entries = json.loads(data)
+    if not isinstance(entries, list):
+        raise ValueError("keine Angebotsliste")
+    offers = []
+    for item in entries:
+        try:
+            platforms = [p.strip() for p in item["platforms"].split(",")]
+            store = next((GAMERPOWER_STORES[p] for p in platforms if p in GAMERPOWER_STORES), None)
+            title = re.sub(r"\s*(\([^()]*\))?\s*Giveaway$", "", item["title"]).strip()
+            if item["type"] != "Game" or "PC" not in platforms or not store or not normalize(title):
+                continue
+            end = item.get("end_date") or "N/A"  # time zone undocumented, read as UTC
+            valid_to = 0 if end == "N/A" else timestamp(end, "%Y-%m-%d %H:%M:%S")
+            offers.append(offer(store, title, item.get("open_giveaway_url") or "", valid_to))
+        except (KeyError, TypeError, AttributeError, ValueError):
+            continue  # one odd entry must not drop the rest
+    return offers
+
+
+def parse(source, data):
+    return parse_gamerpower(data) if source == "gamerpower" else parse_feed(data, source)
+
+
+def load_offers(source, max_age=0):
     """Fresh offers, else the last good feed plus an error text."""
-    cached = cache_dir() / f"{platform}.xml"
+    cached = cache_dir() / f"{source}.{'json' if source == 'gamerpower' else 'xml'}"
     try:
         if max_age and 0 <= time.time() - cached.stat().st_mtime < max_age:
-            return parse_feed(cached.read_bytes(), platform), ""
+            return parse(source, cached.read_bytes()), ""
     except (OSError, ValueError, ET.ParseError):
         pass
     try:
-        data = fetch(platform)
-        offers = parse_feed(data, platform)
+        data = fetch(source)
+        offers = parse(source, data)
         write_atomic(cached, data)
         return offers, ""
     except Exception as error:  # network, HTTP, XML: all fall back to the cache
         try:
-            offers = parse_feed(cached.read_bytes(), platform)
+            offers = parse(source, cached.read_bytes())
         except (OSError, ValueError, ET.ParseError):
             offers = []
-        return offers, f"{platform}: {error}"
+        return offers, f"{source}: {error}"
 
 
 def load_library(platform):
@@ -150,21 +185,21 @@ def status(now=None, max_age=0):
     marks = load_marks()
     libraries = {p: load_library(p) for p in LIBRARIES}
     offers, errors, seen = [], [], set()
-    for platform in PLATFORMS:
-        found, error = load_offers(platform, max_age)
+    for source in SOURCES:
+        found, error = load_offers(source, max_age)
         if error:
             errors.append(error)
-        for offer in found:
-            key = offer["key"]
-            if key in seen or 0 < offer["validTo"] <= now:
+        for item in found:
+            key, platform = item["key"], item["platform"]
+            if key in seen or 0 < item["validTo"] <= now:
                 continue
             seen.add(key)
             if key in marks:
-                offer["claimed"], offer["source"] = bool(marks[key]), "manual"
+                item["claimed"], item["source"] = bool(marks[key]), "manual"
             else:
                 owned = key.split(":", 1)[1] in libraries.get(platform, (set(),))[0]
-                offer["claimed"], offer["source"] = owned, "library" if owned else ""
-            offers.append(offer)
+                item["claimed"], item["source"] = owned, "library" if owned else ""
+            offers.append(item)
     offers.sort(key=lambda o: (o["claimed"], o["validTo"] or float("inf"), o["title"].casefold()))
     return {"ok": True, "offers": offers, "errors": errors,
             "libraries": {p: info for p, (_, info) in libraries.items()}}

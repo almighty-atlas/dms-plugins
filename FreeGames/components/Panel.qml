@@ -74,6 +74,14 @@ PopoutComponent {
                     onClicked: panel.backend.onlyOpen = !panel.backend.onlyOpen
                 }
 
+                DButton {
+                    // Required by GamerPower's API terms.
+                    text: "Daten: GamerPower"
+                    iconName: "open_in_new"
+                    variant: "tonal"
+                    onClicked: Qt.openUrlExternally("https://www.gamerpower.com")
+                }
+
                 DActionButton {
                     iconName: panel.backend.busy ? "hourglass_empty" : "refresh"
                     tooltipText: "Feeds neu laden"

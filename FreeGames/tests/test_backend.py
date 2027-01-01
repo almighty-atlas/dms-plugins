@@ -23,6 +23,11 @@ def entry(title, url="https://example.com/g", valid_to="2027-01-07 16:00"):
             f'<link href="{url}"/></entry>')
 
 
+def gp(title, platforms="PC, Epic Games Store", end="2027-01-07 23:59:00", type="Game",
+       url="https://www.gamerpower.com/open/x"):
+    return {"title": title, "platforms": platforms, "end_date": end, "type": type, "open_giveaway_url": url}
+
+
 def feed(*entries):
     return ('<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
             + "".join(entries) + "</feed>").encode()
@@ -40,7 +45,7 @@ class BackendTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("freegames_under_test", BACKEND)
         self.f = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.f)
-        self.feeds = {"gog": feed(), "epic": feed(), "steam": feed()}
+        self.feeds = {"gog": feed(), "epic": feed(), "steam": feed(), "gamerpower": b"[]"}
 
     def tearDown(self):
         self.dir.cleanup()
@@ -125,6 +130,33 @@ class BackendTest(unittest.TestCase):
             result = self.f.status(now=NOW, max_age=1800)
         self.assertEqual([o["title"] for o in result["offers"]], ["First"])
         self.assertEqual(result["errors"], [])
+
+    def test_gamerpower_adds_pc_games_of_known_stores_only(self):
+        self.feeds["gamerpower"] = json.dumps([
+            gp("Two Skateboards (Epic Games) Giveaway"),
+            gp("Anna's Quest (GOG) Giveaway", "PC, GOG", end="N/A"),
+            gp("Mobile (Mobile) Giveaway", "Epic Games Store, iOS, Android"),
+            gp("Itch (itch.io) Giveaway", "PC, Itch.io"),
+            gp("Loot Giveaway", type="DLC"),
+        ]).encode()
+        offers = self.status()["offers"]
+        self.assertEqual([(o["platform"], o["title"]) for o in offers],
+                         [("epic", "Two Skateboards"), ("gog", "Anna's Quest")])
+        self.assertEqual(offers[1]["validTo"], 0)
+
+    def test_duplicate_offer_keeps_lootscraper_entry(self):
+        self.feeds["epic"] = feed(entry("Epic Games (Game, PC) - PAYDAY 3"))
+        self.feeds["gamerpower"] = json.dumps([gp("PAYDAY 3 (Epic Games) Giveaway")]).encode()
+        offers = self.status()["offers"]
+        self.assertEqual([o["url"] for o in offers], ["https://example.com/g"])
+
+    def test_broken_gamerpower_keeps_other_offers(self):
+        self.feeds["epic"] = feed(entry("Epic Games (Game, PC) - A"))
+        for bad in (b"<html>", b'{"status": 0}', OSError("offline")):
+            self.feeds["gamerpower"] = bad
+            result = self.status()
+            self.assertEqual(len(result["offers"]), 1)
+            self.assertEqual(len(result["errors"]), 1)
 
 
 if __name__ == "__main__":

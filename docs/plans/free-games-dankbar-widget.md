@@ -53,3 +53,5 @@ Abweichung zum Entwurf: Steam-Angebote werden angezeigt, der Abgeholt-Status daf
 3. Abgelaufene Angebote erscheinen nicht.
 4. Titel mit ™/®/Editionszusatz werden gefunden, DLCs oder Fortsetzungen nicht fälschlich.
 5. Fremde Feed-Inhalte: nur https-Links, Titel als Klartext.
+
+Nachtrag nach dem ersten Test: GamerPower als zweite Quelle (nur PC-Vollspiele für GOG, Epic, Steam; Link zu GamerPower im Popout), weil LootScraper viele Angebote nicht führt.
