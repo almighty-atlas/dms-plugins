@@ -1,0 +1,13 @@
+{
+    "id": "freeGames",
+    "name": "Free Games",
+    "capabilities": ["dankbar-widget"],
+    "category": "utilities",
+    "repo": "https://github.com/almighty-atlas/dms-plugins",
+    "path": "FreeGames",
+    "author": "almighty-atlas",
+    "description": "Free game offers from GOG, Epic and Steam, matched against your Heroic library",
+    "dependencies": ["python3"],
+    "compositors": ["any"],
+    "distro": ["any"]
+}
